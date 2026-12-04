@@ -330,19 +330,42 @@ PKEY_Device_DeviceDesc = PROPERTYKEY(
 PKEY_Device_InstanceId = PROPERTYKEY(
     GUID.from_str("{78C34FC8-104A-4ACA-9EA4-524D52996E57}"), 256
 )
+PKEY_Device_ContainerId = PROPERTYKEY(
+    GUID.from_str("{8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C}"), 2
+)
 PKEY_AudioEngine_DeviceFormat = PROPERTYKEY(
     GUID.from_str("{F19F064D-082C-4E27-BC73-6882A1BB8E4C}"), 0
 )
 
+VT_LPWSTR = 31
+VT_BLOB = 65
+VT_CLSID = 72
+
+
+class _PROPVARIANT_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("pBlobData", ctypes.c_void_p),
+    ]
+
+
+class _PROPVARIANT_UNION(ctypes.Union):
+    _fields_ = [
+        ("pwszVal", ctypes.c_void_p),
+        ("puuid", ctypes.c_void_p),
+        ("blob", _PROPVARIANT_BLOB),
+        ("uhVal", ctypes.c_uint64),
+    ]
+
 
 class PROPVARIANT(ctypes.Structure):
+    _anonymous_ = ("data",)
     _fields_ = [
         ("vt", ctypes.c_uint16),
         ("wReserved1", ctypes.c_uint16),
         ("wReserved2", ctypes.c_uint16),
         ("wReserved3", ctypes.c_uint16),
-        ("ptr_or_val", ctypes.c_uint64),
-        ("extra", ctypes.c_uint64),
+        ("data", _PROPVARIANT_UNION),
     ]
 
 
@@ -397,6 +420,62 @@ def parse_ks_stepping_long_range(raw: bytes) -> Optional[dict[str, float]]:
         "max_db": round(step.Maximum / 65536.0, 3),
         "step_db": round(step.SteppingDelta / 65536.0, 4),
     }
+
+
+_IGNORED_CONTAINER_IDS: frozenset[str] = frozenset(
+    {
+        "00000000-0000-0000-0000-000000000000",
+        "00000000-0000-0000-FFFF-FFFFFFFFFFFF",
+    }
+)
+
+
+def _normalize_container_id(raw: Optional[str]) -> Optional[str]:
+    """Normalize a GUID/ContainerID string and filter out null/internal-chassis sentinel GUIDs."""
+    if not raw:
+        return None
+    cleaned = raw.strip().strip("{}").upper()
+    if not cleaned or cleaned in _IGNORED_CONTAINER_IDS:
+        return None
+    try:
+        norm = str(uuid.UUID(cleaned)).upper()
+    except ValueError:
+        return None
+    if norm in _IGNORED_CONTAINER_IDS:
+        return None
+    return norm
+
+
+def _select_wasapi_endpoint_match(
+    candidates: list[dict[str, Any]],
+    vid_pid_substr: str,
+    container_ids: Optional[set[str]] = None,
+    product_substr: Optional[str] = None,
+) -> Optional[int]:
+    """Select the best matching WASAPI endpoint index by ContainerId -> InstanceId -> FriendlyName."""
+    norm_containers = {
+        c for c in (_normalize_container_id(x) for x in (container_ids or ())) if c
+    }
+    vp_upper = vid_pid_substr.upper()
+    prod_lower = product_substr.lower() if product_substr else ""
+
+    inst_match_idx: Optional[int] = None
+    name_match_idx: Optional[int] = None
+
+    for idx, cand in enumerate(candidates):
+        cand_cid = _normalize_container_id(cand.get("container_id"))
+        if cand_cid and cand_cid in norm_containers:
+            return idx
+        cand_inst = str(cand.get("instance_id") or "")
+        if inst_match_idx is None and vp_upper and vp_upper in cand_inst.upper():
+            inst_match_idx = idx
+        cand_name = str(cand.get("name") or "")
+        if name_match_idx is None and prod_lower and prod_lower in cand_name.lower():
+            name_match_idx = idx
+
+    if inst_match_idx is not None:
+        return inst_match_idx
+    return name_match_idx
 
 
 def build_hidp_interface_info(if_num: int, caps: dict[str, Any]) -> HidInterfaceInfo:
@@ -733,16 +812,19 @@ def enum_device_interfaces(guid: GUID) -> list[tuple[str, str]]:
     return results
 
 
-def _lookup_registry_usb_info(vid: int, pid: int) -> tuple[list[str], dict[str, str]]:
-    """Scan HKLM\\SYSTEM\\CurrentControlSet\\Enum\\USB for interface GUIDs and bound Service drivers."""
+def _lookup_registry_usb_info(
+    vid: int, pid: int
+) -> tuple[list[str], dict[str, str], set[str]]:
+    """Scan HKLM\\SYSTEM\\CurrentControlSet\\Enum\\USB for interface GUIDs, bound Services, and ContainerIDs."""
     try:
         import winreg
     except ImportError:
-        return [], {}
+        return [], {}, set()
 
     guids: list[str] = []
     seen_guids: set[str] = set()
     bound_drivers: dict[str, str] = {}
+    container_ids: set[str] = set()
 
     usb_root = r"SYSTEM\CurrentControlSet\Enum\USB"
     prefix = f"VID_{vid:04X}&PID_{pid:04X}"
@@ -774,6 +856,13 @@ def _lookup_registry_usb_info(vid: int, pid: int) -> tuple[list[str], dict[str, 
                                             bound_drivers[sub_name] = str(svc)
                                     except OSError:
                                         pass
+                                    try:
+                                        cid_raw, _ = winreg.QueryValueEx(h_inst, "ContainerID")
+                                        cid_norm = _normalize_container_id(str(cid_raw))
+                                        if cid_norm:
+                                            container_ids.add(cid_norm)
+                                    except OSError:
+                                        pass
                             except OSError:
                                 pass
                             try:
@@ -800,7 +889,7 @@ def _lookup_registry_usb_info(vid: int, pid: int) -> tuple[list[str], dict[str, 
                     pass
     except OSError:
         pass
-    return guids, bound_drivers
+    return guids, bound_drivers, container_ids
 
 
 def _hub_get_descriptor(
@@ -1291,6 +1380,7 @@ def _find_wasapi_endpoint(
     data_flow: int,
     vid_pid_substr: str,
     product_substr: Optional[str] = None,
+    container_ids: Optional[set[str]] = None,
 ) -> Optional[tuple[ctypes.c_void_p, str, dict[str, Any]]]:
     enum_endpoints = _com_vtable_fn(
         enum_ptr,
@@ -1304,6 +1394,8 @@ def _find_wasapi_endpoint(
     hr = enum_endpoints(enum_ptr, data_flow, DEVICE_STATE_ACTIVE, ctypes.byref(coll_ptr))
     if hr != 0:
         raise OSError(f"EnumAudioEndpoints(flow={data_flow}) failed: 0x{hr & 0xFFFFFFFF:08X}")
+    candidates: list[dict[str, Any]] = []
+    dev_ptrs: list[ctypes.c_void_p] = []
     try:
         get_count = _com_vtable_fn(
             coll_ptr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_uint)
@@ -1313,7 +1405,6 @@ def _find_wasapi_endpoint(
         )
         cnt = ctypes.c_uint(0)
         get_count(coll_ptr, ctypes.byref(cnt))
-        fallback: Optional[tuple[ctypes.c_void_p, str, dict[str, Any]]] = None
         for i in range(cnt.value):
             dev_ptr = ctypes.c_void_p()
             if item_fn(coll_ptr, i, ctypes.byref(dev_ptr)) != 0:
@@ -1328,6 +1419,7 @@ def _find_wasapi_endpoint(
             ps_ptr = ctypes.c_void_p()
             name = ""
             inst_id = ""
+            container_id: Optional[str] = None
             dev_fmt: dict[str, Any] = {}
             if open_ps(dev_ptr, STGM_READ, ctypes.byref(ps_ptr)) == 0:
                 try:
@@ -1340,18 +1432,29 @@ def _find_wasapi_endpoint(
                     )
                     pv = PROPVARIANT()
                     if get_val(ps_ptr, ctypes.byref(PKEY_Device_FriendlyName), ctypes.byref(pv)) == 0:
-                        if pv.vt == 31 and pv.ptr_or_val:
-                            name = ctypes.wstring_at(pv.ptr_or_val)
+                        if pv.vt == VT_LPWSTR and pv.pwszVal:
+                            name = ctypes.wstring_at(pv.pwszVal)
                         ole32.PropVariantClear(ctypes.byref(pv))
                     pv_id = PROPVARIANT()
                     if get_val(ps_ptr, ctypes.byref(PKEY_Device_InstanceId), ctypes.byref(pv_id)) == 0:
-                        if pv_id.vt == 31 and pv_id.ptr_or_val:
-                            inst_id = ctypes.wstring_at(pv_id.ptr_or_val)
+                        if pv_id.vt == VT_LPWSTR and pv_id.pwszVal:
+                            inst_id = ctypes.wstring_at(pv_id.pwszVal)
                         ole32.PropVariantClear(ctypes.byref(pv_id))
+                    pv_cid = PROPVARIANT()
+                    if get_val(ps_ptr, ctypes.byref(PKEY_Device_ContainerId), ctypes.byref(pv_cid)) == 0:
+                        if pv_cid.vt == VT_LPWSTR and pv_cid.pwszVal:
+                            container_id = ctypes.wstring_at(pv_cid.pwszVal)
+                        elif pv_cid.vt == VT_CLSID and pv_cid.puuid:
+                            container_id = GUID.from_address(pv_cid.puuid).to_str()
+                        ole32.PropVariantClear(ctypes.byref(pv_cid))
                     pv_fmt = PROPVARIANT()
                     if get_val(ps_ptr, ctypes.byref(PKEY_AudioEngine_DeviceFormat), ctypes.byref(pv_fmt)) == 0:
-                        if pv_fmt.vt == 65 and pv_fmt.extra:
-                            wf = WAVEFORMATEX.from_address(pv_fmt.extra)
+                        if (
+                            pv_fmt.vt == VT_BLOB
+                            and pv_fmt.blob.pBlobData
+                            and pv_fmt.blob.cbSize >= ctypes.sizeof(WAVEFORMATEX)
+                        ):
+                            wf = WAVEFORMATEX.from_address(pv_fmt.blob.pBlobData)
                             dev_fmt = {
                                 "rate": wf.nSamplesPerSec,
                                 "channels": wf.nChannels,
@@ -1362,19 +1465,34 @@ def _find_wasapi_endpoint(
                 finally:
                     _com_release(ps_ptr)
 
-            if vid_pid_substr.upper() in inst_id.upper():
-                if fallback is not None:
-                    _com_release(fallback[0])
-                return dev_ptr, name, dev_fmt
-            if (
-                fallback is None
-                and product_substr
-                and product_substr.lower() in name.lower()
-            ):
-                fallback = (dev_ptr, name, dev_fmt)
+            dev_ptrs.append(dev_ptr)
+            candidates.append(
+                {
+                    "name": name,
+                    "instance_id": inst_id,
+                    "container_id": container_id,
+                    "dev_fmt": dev_fmt,
+                }
+            )
+
+        selected_idx = _select_wasapi_endpoint_match(
+            candidates,
+            vid_pid_substr=vid_pid_substr,
+            container_ids=container_ids,
+            product_substr=product_substr,
+        )
+        selected: Optional[tuple[ctypes.c_void_p, str, dict[str, Any]]] = None
+        for idx, dev_ptr in enumerate(dev_ptrs):
+            if idx == selected_idx:
+                cand = candidates[idx]
+                selected = (dev_ptr, cand["name"], cand["dev_fmt"])
             else:
                 _com_release(dev_ptr)
-        return fallback
+        return selected
+    except Exception:
+        for dev_ptr in dev_ptrs:
+            _com_release(dev_ptr)
+        raise
     finally:
         _com_release(coll_ptr)
 
@@ -1731,6 +1849,7 @@ def _probe_wasapi_endpoints(
     parsed: ParsedDescriptors,
     drift_seconds: float = 15.0,
     rates: Optional[list[int]] = None,
+    container_ids: Optional[set[str]] = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Probe active WASAPI render/capture endpoints for device."""
     _require_windows()
@@ -1777,8 +1896,22 @@ def _probe_wasapi_endpoints(
             errors.append(f"CoCreateInstance(MMDeviceEnumerator) failed: 0x{hr & 0xFFFFFFFF:08X}")
             return endpoints, errors
 
-        pb_match = _find_wasapi_endpoint(ole32, enum_ptr, eRender, vid_pid_substr, device.product)
-        cap_match = _find_wasapi_endpoint(ole32, enum_ptr, eCapture, vid_pid_substr, device.product)
+        pb_match = _find_wasapi_endpoint(
+            ole32,
+            enum_ptr,
+            eRender,
+            vid_pid_substr,
+            device.product,
+            container_ids=container_ids,
+        )
+        cap_match = _find_wasapi_endpoint(
+            ole32,
+            enum_ptr,
+            eCapture,
+            vid_pid_substr,
+            device.product,
+            container_ids=container_ids,
+        )
 
         try:
             for direction, match, channels in (
@@ -1931,7 +2064,7 @@ def find_winusb_candidate_paths(
     guid_strs: list[str] = []
     if winusb_guid:
         guid_strs.append(winusb_guid)
-    reg_guids, _ = _lookup_registry_usb_info(vid, pid)
+    reg_guids, _, _ = _lookup_registry_usb_info(vid, pid)
     guid_strs.extend(reg_guids)
     guid_strs.append("{A5DCBF10-6530-11D2-901F-00C04FB951ED}")  # GUID_DEVINTERFACE_USB_DEVICE
 
@@ -2071,7 +2204,7 @@ class WindowsBackend:
             os_name="windows",
             elevated=_is_windows_admin(),
         )
-        _, bound_drivers = _lookup_registry_usb_info(device.vid, device.pid)
+        _, bound_drivers, container_ids = _lookup_registry_usb_info(device.vid, device.pid)
         report.bound_drivers.update(bound_drivers)
 
         try:
@@ -2081,7 +2214,11 @@ class WindowsBackend:
 
         try:
             wasapi_eps, wasapi_errs = _probe_wasapi_endpoints(
-                device, parsed, drift_seconds=drift_seconds, rates=rates
+                device,
+                parsed,
+                drift_seconds=drift_seconds,
+                rates=rates,
+                container_ids=container_ids,
             )
             report.wasapi_endpoints = wasapi_eps
             report.errors.extend(wasapi_errs)

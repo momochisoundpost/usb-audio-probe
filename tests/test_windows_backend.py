@@ -14,8 +14,12 @@ from usb_audio_probe.backends.windows import (
     KSPROPERTY_DESCRIPTION,
     KSPROPERTY_MEMBERSHEADER,
     KSPROPERTY_STEPPING_LONG,
+    PROPVARIANT,
     WinUsbControlTransport,
     WindowsBackend,
+    _PROPVARIANT_BLOB,
+    _normalize_container_id,
+    _select_wasapi_endpoint_match,
     build_hidp_interface_info,
     parse_ks_stepping_long_range,
 )
@@ -131,6 +135,82 @@ class TestWindowsBackend(unittest.TestCase):
         # Context exit must free WinUSB handle and close file handle once
         fake_winusb.WinUsb_Free.assert_called_once()
         fake_k32.CloseHandle.assert_called_once_with(100)
+
+    def test_propvariant_layout_32_and_64_bit(self) -> None:
+        ptr_size = ctypes.sizeof(ctypes.c_void_p)
+        self.assertEqual(PROPVARIANT.vt.offset, 0)
+        self.assertEqual(PROPVARIANT.pwszVal.offset, 8)
+        self.assertEqual(PROPVARIANT.puuid.offset, 8)
+        self.assertEqual(PROPVARIANT.blob.offset + _PROPVARIANT_BLOB.cbSize.offset, 8)
+        self.assertEqual(
+            PROPVARIANT.blob.offset + _PROPVARIANT_BLOB.pBlobData.offset,
+            8 + ptr_size,
+        )
+        expected_size = 24 if ptr_size == 8 else 16
+        self.assertEqual(ctypes.sizeof(PROPVARIANT), expected_size)
+
+    def test_wasapi_endpoint_matching_container_id_swd_and_fallbacks(self) -> None:
+        # Sentinel / internal chassis GUIDs must be filtered out
+        self.assertIsNone(_normalize_container_id("{00000000-0000-0000-0000-000000000000}"))
+        self.assertIsNone(_normalize_container_id("{00000000-0000-0000-ffff-ffffffffffff}"))
+        self.assertEqual(
+            _normalize_container_id("{a1b2c3d4-1111-2222-3333-444455556666}"),
+            "A1B2C3D4-1111-2222-3333-444455556666",
+        )
+
+        # Windows 10/11 SWD endpoints: instance_id lacks VID/PID, ContainerId wins
+        candidates = [
+            {
+                "name": "Speakers (Internal Audio)",
+                "instance_id": r"SWD\MMDEVAPI\{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}",
+                "container_id": "{00000000-0000-0000-FFFF-FFFFFFFFFFFF}",
+            },
+            {
+                "name": "Speakers (USB Audio Device)",
+                "instance_id": r"SWD\MMDEVAPI\{0.0.0.00000000}.{22222222-2222-2222-2222-222222222222}",
+                "container_id": "{a1b2c3d4-1111-2222-3333-444455556666}",
+            },
+        ]
+        idx = _select_wasapi_endpoint_match(
+            candidates,
+            vid_pid_substr="VID_1234&PID_5678",
+            container_ids={"A1B2C3D4-1111-2222-3333-444455556666"},
+            product_substr=None,
+        )
+        self.assertEqual(idx, 1)
+
+        # Fallback to VID_XXXX&PID_YYYY in instance_id when container_id is absent
+        candidates_inst = [
+            {"name": "Other DAC", "instance_id": "SWD\\MMDEVAPI\\{other}", "container_id": None},
+            {
+                "name": "Generic Speakers",
+                "instance_id": r"USB\VID_1234&PID_5678&MI_00\6&1234",
+                "container_id": None,
+            },
+        ]
+        self.assertEqual(
+            _select_wasapi_endpoint_match(
+                candidates_inst,
+                vid_pid_substr="VID_1234&PID_5678",
+                container_ids=set(),
+                product_substr="Other DAC",
+            ),
+            1,
+        )
+
+        # Fallback to friendly name when neither container_id nor instance_id matches
+        candidates_name = [
+            {"name": "Speakers (Target USB DAC)", "instance_id": "SWD\\MMDEVAPI\\{abc}", "container_id": None},
+        ]
+        self.assertEqual(
+            _select_wasapi_endpoint_match(
+                candidates_name,
+                vid_pid_substr="VID_1234&PID_5678",
+                container_ids=set(),
+                product_substr="Target USB DAC",
+            ),
+            0,
+        )
 
 
 if __name__ == "__main__":
