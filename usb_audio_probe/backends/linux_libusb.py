@@ -1,0 +1,914 @@
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import os
+import signal
+import threading
+import time
+from typing import Any, Optional
+
+from usb_audio_probe.backends.base import ControlTransport, ProbeBackend, UsbTransportError
+from usb_audio_probe.backends.linux_os import collect_linux_os_stack
+from usb_audio_probe.descriptors.parser import parse_config_descriptor
+from usb_audio_probe.descriptors.quirks import analyze_architecture
+from usb_audio_probe.models import (
+    DeviceInfo,
+    IsochProbeReport,
+    OsStackReport,
+    ParsedDescriptors,
+)
+from usb_audio_probe.probers.isoch import (
+    DEFAULT_EP0_TIMEOUT_MS,
+    DEFAULT_ISOCH_DRAIN_TIMEOUT_MS,
+    CadenceAccumulator,
+    run_active_isoch_probe,
+    validate_allowed_control_out,
+)
+
+# libusb-1.0 constants
+LIBUSB_SUCCESS = 0
+LIBUSB_ERROR_IO = -1
+LIBUSB_ERROR_INVALID_PARAM = -2
+LIBUSB_ERROR_ACCESS = -3
+LIBUSB_ERROR_NO_DEVICE = -4
+LIBUSB_ERROR_NOT_FOUND = -5
+LIBUSB_ERROR_BUSY = -6
+LIBUSB_ERROR_TIMEOUT = -7
+LIBUSB_ERROR_OVERFLOW = -8
+LIBUSB_ERROR_PIPE = -9
+LIBUSB_ERROR_INTERRUPTED = -10
+LIBUSB_ERROR_NO_MEM = -11
+LIBUSB_ERROR_NOT_SUPPORTED = -12
+
+LIBUSB_TRANSFER_TYPE_ISOCHRONOUS = 1
+LIBUSB_TRANSFER_COMPLETED = 0
+LIBUSB_TRANSFER_ERROR = 1
+LIBUSB_TRANSFER_TIMED_OUT = 2
+LIBUSB_TRANSFER_CANCELLED = 3
+LIBUSB_TRANSFER_STALL = 4
+LIBUSB_TRANSFER_NO_DEVICE = 5
+LIBUSB_TRANSFER_OVERFLOW = 6
+
+LIBUSB_SPEED_MAP = {
+    0: "Unknown",
+    1: "LowSpeed",
+    2: "FullSpeed",
+    3: "HighSpeed",
+    4: "SuperSpeed",
+    5: "SuperSpeedPlus",
+}
+
+LIBUSB_ERROR_CODES = {
+    LIBUSB_ERROR_IO: "IO_ERROR",
+    LIBUSB_ERROR_INVALID_PARAM: "INVALID_PARAM",
+    LIBUSB_ERROR_ACCESS: "ACCESS_DENIED",
+    LIBUSB_ERROR_NO_DEVICE: "NO_DEVICE",
+    LIBUSB_ERROR_NOT_FOUND: "NOT_FOUND",
+    LIBUSB_ERROR_BUSY: "BUSY",
+    LIBUSB_ERROR_TIMEOUT: "TIMEOUT",
+    LIBUSB_ERROR_OVERFLOW: "OVERFLOW",
+    LIBUSB_ERROR_PIPE: "STALL",
+    LIBUSB_ERROR_INTERRUPTED: "INTERRUPTED",
+    LIBUSB_ERROR_NO_MEM: "NO_MEM",
+    LIBUSB_ERROR_NOT_SUPPORTED: "NOT_SUPPORTED",
+}
+
+# Isoch ring sizing constants
+ISOCH_NUM_URBS = 8
+ISOCH_HS_PACKETS_PER_URB = 32
+ISOCH_FS_PACKETS_PER_URB = 8
+
+
+class _LibusbDeviceDescriptor(ctypes.Structure):
+    _fields_ = [
+        ("bLength", ctypes.c_uint8),
+        ("bDescriptorType", ctypes.c_uint8),
+        ("bcdUSB", ctypes.c_uint16),
+        ("bDeviceClass", ctypes.c_uint8),
+        ("bDeviceSubClass", ctypes.c_uint8),
+        ("bDeviceProtocol", ctypes.c_uint8),
+        ("bMaxPacketSize0", ctypes.c_uint8),
+        ("idVendor", ctypes.c_uint16),
+        ("idProduct", ctypes.c_uint16),
+        ("bcdDevice", ctypes.c_uint16),
+        ("iManufacturer", ctypes.c_uint8),
+        ("iProduct", ctypes.c_uint8),
+        ("iSerialNumber", ctypes.c_uint8),
+        ("bNumConfigurations", ctypes.c_uint8),
+    ]
+
+
+class _LibusbIsoPacketDescriptor(ctypes.Structure):
+    _fields_ = [
+        ("length", ctypes.c_uint),
+        ("actual_length", ctypes.c_uint),
+        ("status", ctypes.c_int),
+    ]
+
+
+class _LibusbTransfer(ctypes.Structure):
+    pass
+
+
+_TRANSFER_CB_TYPE = ctypes.CFUNCTYPE(None, ctypes.POINTER(_LibusbTransfer))
+
+_LibusbTransfer._fields_ = [
+    ("dev_handle", ctypes.c_void_p),
+    ("flags", ctypes.c_uint8),
+    ("endpoint", ctypes.c_uint8),
+    ("type", ctypes.c_uint8),
+    ("timeout", ctypes.c_uint),
+    ("status", ctypes.c_int),
+    ("length", ctypes.c_int),
+    ("actual_length", ctypes.c_int),
+    ("callback", _TRANSFER_CB_TYPE),
+    ("user_data", ctypes.c_void_p),
+    ("buffer", ctypes.c_void_p),
+    ("num_iso_packets", ctypes.c_int),
+]
+
+
+class _Timeval(ctypes.Structure):
+    _fields_ = [
+        ("tv_sec", ctypes.c_long),
+        ("tv_usec", ctypes.c_long),
+    ]
+
+
+def _raise_libusb_error(rc: int, context: str) -> None:
+    code = LIBUSB_ERROR_CODES.get(rc, f"LIBUSB_ERR_{rc}")
+    raise UsbTransportError(code, f"{context}: {code} ({rc})")
+
+
+def _load_libusb_cdll() -> ctypes.CDLL:
+    """Lazily load libusb-1.0.so.0 via ctypes (never called at import time)."""
+    candidates: list[str] = ["libusb-1.0.so.0"]
+    found = ctypes.util.find_library("usb-1.0")
+    if found and found not in candidates:
+        candidates.append(found)
+
+    last_err: Optional[Exception] = None
+    for name in candidates:
+        try:
+            lib = ctypes.CDLL(name)
+            _configure_libusb_prototypes(lib)
+            return lib
+        except OSError as exc:
+            last_err = exc
+    raise UsbTransportError(
+        "LIBUSB_UNAVAILABLE",
+        f"Could not load libusb-1.0.so.0: {last_err}",
+    )
+
+
+def _configure_libusb_prototypes(lib: ctypes.CDLL) -> None:
+    lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    lib.libusb_init.restype = ctypes.c_int
+
+    lib.libusb_exit.argtypes = [ctypes.c_void_p]
+    lib.libusb_exit.restype = None
+
+    lib.libusb_get_device_list.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)),
+    ]
+    lib.libusb_get_device_list.restype = ctypes.c_ssize_t
+
+    lib.libusb_free_device_list.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_int,
+    ]
+    lib.libusb_free_device_list.restype = None
+
+    lib.libusb_get_device_descriptor.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_LibusbDeviceDescriptor),
+    ]
+    lib.libusb_get_device_descriptor.restype = ctypes.c_int
+
+    lib.libusb_get_bus_number.argtypes = [ctypes.c_void_p]
+    lib.libusb_get_bus_number.restype = ctypes.c_uint8
+
+    lib.libusb_get_device_address.argtypes = [ctypes.c_void_p]
+    lib.libusb_get_device_address.restype = ctypes.c_uint8
+
+    lib.libusb_get_device_speed.argtypes = [ctypes.c_void_p]
+    lib.libusb_get_device_speed.restype = ctypes.c_int
+
+    lib.libusb_open.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.libusb_open.restype = ctypes.c_int
+
+    lib.libusb_close.argtypes = [ctypes.c_void_p]
+    lib.libusb_close.restype = None
+
+    lib.libusb_get_string_descriptor_ascii.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint8,
+        ctypes.c_char_p,
+        ctypes.c_int,
+    ]
+    lib.libusb_get_string_descriptor_ascii.restype = ctypes.c_int
+
+    lib.libusb_kernel_driver_active.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.libusb_kernel_driver_active.restype = ctypes.c_int
+
+    lib.libusb_detach_kernel_driver.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.libusb_detach_kernel_driver.restype = ctypes.c_int
+
+    lib.libusb_attach_kernel_driver.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.libusb_attach_kernel_driver.restype = ctypes.c_int
+
+    lib.libusb_claim_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.libusb_claim_interface.restype = ctypes.c_int
+
+    lib.libusb_release_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.libusb_release_interface.restype = ctypes.c_int
+
+    lib.libusb_set_interface_alt_setting.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.libusb_set_interface_alt_setting.restype = ctypes.c_int
+
+    lib.libusb_control_transfer.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_uint16,
+        ctypes.c_uint16,
+        ctypes.c_void_p,
+        ctypes.c_uint16,
+        ctypes.c_uint,
+    ]
+    lib.libusb_control_transfer.restype = ctypes.c_int
+
+    lib.libusb_alloc_transfer.argtypes = [ctypes.c_int]
+    lib.libusb_alloc_transfer.restype = ctypes.POINTER(_LibusbTransfer)
+
+    lib.libusb_free_transfer.argtypes = [ctypes.POINTER(_LibusbTransfer)]
+    lib.libusb_free_transfer.restype = None
+
+    lib.libusb_submit_transfer.argtypes = [ctypes.POINTER(_LibusbTransfer)]
+    lib.libusb_submit_transfer.restype = ctypes.c_int
+
+    lib.libusb_cancel_transfer.argtypes = [ctypes.POINTER(_LibusbTransfer)]
+    lib.libusb_cancel_transfer.restype = ctypes.c_int
+
+    lib.libusb_handle_events_timeout_completed.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_Timeval),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.libusb_handle_events_timeout_completed.restype = ctypes.c_int
+
+
+def _get_iso_packet_array(
+    transfer_ptr: ctypes.POINTER(_LibusbTransfer), num_packets: int
+) -> ctypes.Array[_LibusbIsoPacketDescriptor]:
+    base_addr = ctypes.addressof(transfer_ptr.contents)
+    arr_addr = base_addr + ctypes.sizeof(_LibusbTransfer)
+    return (_LibusbIsoPacketDescriptor * num_packets).from_address(arr_addr)
+
+
+class LibusbControlTransport:
+    """Read-only EP0 control-IN transport backed by libusb-1.0."""
+
+    def __init__(self, lib: ctypes.CDLL, ctx: ctypes.c_void_p, handle: ctypes.c_void_p) -> None:
+        self._lib = lib
+        self._ctx = ctx
+        self._handle = handle
+        self._closed = False
+
+    def control_in(
+        self,
+        bm_request_type: int,
+        b_request: int,
+        w_value: int,
+        w_index: int,
+        length: int,
+        timeout_ms: int = DEFAULT_EP0_TIMEOUT_MS,
+    ) -> bytes:
+        if self._closed:
+            raise UsbTransportError("CLOSED", "libusb handle is closed")
+        buf = ctypes.create_string_buffer(max(1, length))
+        rc = self._lib.libusb_control_transfer(
+            self._handle,
+            bm_request_type,
+            b_request,
+            w_value,
+            w_index,
+            ctypes.byref(buf),
+            length,
+            timeout_ms,
+        )
+        if rc < 0:
+            _raise_libusb_error(rc, "libusb_control_transfer(IN)")
+        return buf.raw[:rc]
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            if self._handle:
+                self._lib.libusb_close(self._handle)
+                self._handle = None
+            if self._ctx:
+                self._lib.libusb_exit(self._ctx)
+                self._ctx = None
+
+    def __enter__(self) -> LibusbControlTransport:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+
+class LibusbIsochSession:
+    """Live libusb-1.0 IsochSession with 8-URB async ring and signal-safe kernel reattach."""
+
+    def __init__(
+        self,
+        lib: ctypes.CDLL,
+        ctx: ctypes.c_void_p,
+        handle: ctypes.c_void_p,
+        interfaces: list[int],
+    ) -> None:
+        self._lib = lib
+        self._ctx = ctx
+        self._handle = handle
+        self._interfaces = sorted(set(interfaces))
+        self._detached_interfaces: list[int] = []
+        self._claimed_interfaces: list[int] = []
+        self._streaming_interfaces: set[int] = set()
+        self._stop_requested = False
+        self._closed = False
+        self._prev_sigint: Any = None
+        self._prev_sigterm: Any = None
+        self._signals_installed = False
+
+        self._install_signal_handlers()
+        try:
+            for if_num in self._interfaces:
+                active = self._lib.libusb_kernel_driver_active(self._handle, if_num)
+                if active == 1:
+                    rc = self._lib.libusb_detach_kernel_driver(self._handle, if_num)
+                    if rc != LIBUSB_SUCCESS:
+                        _raise_libusb_error(rc, f"detach kernel driver IF {if_num}")
+                    self._detached_interfaces.append(if_num)
+                rc = self._lib.libusb_claim_interface(self._handle, if_num)
+                if rc != LIBUSB_SUCCESS:
+                    _raise_libusb_error(rc, f"claim interface IF {if_num}")
+                self._claimed_interfaces.append(if_num)
+        except Exception:
+            self.close()
+            raise
+
+    def _install_signal_handlers(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        try:
+            self._prev_sigint = signal.getsignal(signal.SIGINT)
+            self._prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGINT, self._handle_signal)
+            signal.signal(signal.SIGTERM, self._handle_signal)
+            self._signals_installed = True
+        except (ValueError, OSError):
+            self._signals_installed = False
+
+    def _restore_signal_handlers(self) -> None:
+        if not self._signals_installed:
+            return
+        try:
+            if self._prev_sigint is not None:
+                signal.signal(signal.SIGINT, self._prev_sigint)
+            if self._prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, self._prev_sigterm)
+        except (ValueError, OSError):
+            pass
+        self._signals_installed = False
+
+    def _handle_signal(self, signum: int, frame: Any) -> None:
+        self._stop_requested = True
+        raise KeyboardInterrupt(f"Signal {signum} received during active isoch probe")
+
+    def set_interface(self, if_num: int, alt: int) -> None:
+        if self._closed:
+            raise UsbTransportError("CLOSED", "isoch session is closed")
+        rc = self._lib.libusb_set_interface_alt_setting(self._handle, if_num, alt)
+        if rc != LIBUSB_SUCCESS:
+            _raise_libusb_error(rc, f"set_interface(IF {if_num}, alt {alt})")
+        if alt != 0:
+            self._streaming_interfaces.add(if_num)
+
+    def control_in(
+        self,
+        bm_request_type: int,
+        b_request: int,
+        w_value: int,
+        w_index: int,
+        length: int,
+        timeout_ms: int = DEFAULT_EP0_TIMEOUT_MS,
+    ) -> bytes:
+        if self._closed:
+            raise UsbTransportError("CLOSED", "isoch session is closed")
+        buf = ctypes.create_string_buffer(max(1, length))
+        rc = self._lib.libusb_control_transfer(
+            self._handle,
+            bm_request_type,
+            b_request,
+            w_value,
+            w_index,
+            ctypes.byref(buf),
+            length,
+            timeout_ms,
+        )
+        if rc < 0:
+            _raise_libusb_error(rc, "libusb_control_transfer(IN)")
+        return buf.raw[:rc]
+
+    def control_out_allowed(
+        self,
+        bm_request_type: int,
+        b_request: int,
+        w_value: int,
+        w_index: int,
+        data: bytes,
+        timeout_ms: int = DEFAULT_EP0_TIMEOUT_MS,
+    ) -> int:
+        if self._closed:
+            raise UsbTransportError("CLOSED", "isoch session is closed")
+        validate_allowed_control_out(bm_request_type, b_request, w_value, w_index, data)
+        buf = ctypes.create_string_buffer(data, len(data))
+        rc = self._lib.libusb_control_transfer(
+            self._handle,
+            bm_request_type,
+            b_request,
+            w_value,
+            w_index,
+            ctypes.byref(buf),
+            len(data),
+            timeout_ms,
+        )
+        if rc < 0:
+            _raise_libusb_error(rc, "libusb_control_transfer(OUT)")
+        return rc
+
+    def stream_isoch(
+        self,
+        out_ep: Optional[int],
+        out_payload_byte: Optional[int],
+        out_mps: int,
+        in_ep: Optional[int],
+        in_mps: int,
+        fb_ep: Optional[int],
+        fb_mps: int,
+        sample_rate: int,
+        frame_bytes: int,
+        uframes_per_sec: int,
+        duration_s: float,
+    ) -> dict[str, Any]:
+        """Run an 8-URB async isochronous ring (32 uframes/URB HS or 8 frames/URB FS)."""
+        if self._closed:
+            raise UsbTransportError("CLOSED", "isoch session is closed")
+
+        packets_per_urb = (
+            ISOCH_HS_PACKETS_PER_URB
+            if uframes_per_sec >= 8000
+            else ISOCH_FS_PACKETS_PER_URB
+        )
+        cadence = CadenceAccumulator(sample_rate, uframes_per_sec)
+        fill_byte = 0x00 if out_payload_byte is None else (out_payload_byte & 0xFF)
+
+        stats: dict[str, Any] = {
+            "packets_submitted": 0,
+            "packets_completed": 0,
+            "zero_length_packets": 0,
+            "non_zero_audio_packets": 0,
+            "total_bytes": 0,
+            "total_frames": 0,
+            "min_packet_bytes": None,
+            "max_packet_bytes": None,
+            "measured_rate_hz": None,
+            "feedback_packets": [],
+        }
+
+        active_transfers: dict[int, dict[str, Any]] = {}
+        inflight = 0
+        stopping = False
+        callbacks: list[Any] = []
+        start_time = time.monotonic()
+        end_time = start_time + max(0.05, float(duration_s))
+
+        def _prepare_out_urb(entry: dict[str, Any]) -> None:
+            xfer = entry["xfer"]
+            buf = entry["buf"]
+            iso_arr = _get_iso_packet_array(xfer, packets_per_urb)
+            total_len = 0
+            for i in range(packets_per_urb):
+                pkt_len = min(out_mps, cadence.next_frames() * frame_bytes)
+                iso_arr[i].length = pkt_len
+                iso_arr[i].actual_length = 0
+                iso_arr[i].status = 0
+                total_len += pkt_len
+            ctypes.memset(ctypes.addressof(buf), fill_byte, total_len)
+            xfer.contents.length = total_len
+
+        def _prepare_in_urb(entry: dict[str, Any], mps: int, pkt_count: int) -> None:
+            xfer = entry["xfer"]
+            iso_arr = _get_iso_packet_array(xfer, pkt_count)
+            for i in range(pkt_count):
+                iso_arr[i].length = mps
+                iso_arr[i].actual_length = 0
+                iso_arr[i].status = 0
+            xfer.contents.length = mps * pkt_count
+
+        def _on_complete(xfer_ptr: ctypes.POINTER(_LibusbTransfer)) -> None:
+            nonlocal inflight
+            key = ctypes.addressof(xfer_ptr.contents)
+            entry = active_transfers.get(key)
+            if entry is None:
+                return
+            inflight -= 1
+            role = entry["role"]
+            pkt_count = entry["pkt_count"]
+            iso_arr = _get_iso_packet_array(xfer_ptr, pkt_count)
+            raw_buf = entry["buf"].raw
+
+            offset = 0
+            for i in range(pkt_count):
+                pkt = iso_arr[i]
+                actual = int(pkt.actual_length)
+                if role == "fb":
+                    if pkt.status == LIBUSB_TRANSFER_COMPLETED and actual >= 3:
+                        stats["feedback_packets"].append(raw_buf[offset : offset + actual])
+                else:
+                    stats["packets_completed"] += 1
+                    if actual == 0:
+                        stats["zero_length_packets"] += 1
+                    else:
+                        stats["non_zero_audio_packets"] += 1
+                        stats["total_bytes"] += actual
+                        stats["total_frames"] += actual // max(1, frame_bytes)
+                        if (
+                            stats["min_packet_bytes"] is None
+                            or actual < stats["min_packet_bytes"]
+                        ):
+                            stats["min_packet_bytes"] = actual
+                        if (
+                            stats["max_packet_bytes"] is None
+                            or actual > stats["max_packet_bytes"]
+                        ):
+                            stats["max_packet_bytes"] = actual
+                offset += int(pkt.length)
+
+            if not stopping and not self._stop_requested and time.monotonic() < end_time:
+                if role == "out":
+                    _prepare_out_urb(entry)
+                elif role == "in":
+                    _prepare_in_urb(entry, in_mps, pkt_count)
+                elif role == "fb":
+                    _prepare_in_urb(entry, fb_mps, pkt_count)
+                rc = self._lib.libusb_submit_transfer(xfer_ptr)
+                if rc == LIBUSB_SUCCESS:
+                    inflight += 1
+                    if role != "fb":
+                        stats["packets_submitted"] += pkt_count
+
+        cb_func = _TRANSFER_CB_TYPE(_on_complete)
+        callbacks.append(cb_func)
+
+        def _alloc_and_submit(role: str, ep: int, mps: int, pkt_count: int) -> None:
+            nonlocal inflight
+            for _ in range(ISOCH_NUM_URBS):
+                xfer = self._lib.libusb_alloc_transfer(pkt_count)
+                if not xfer:
+                    raise UsbTransportError("NO_MEM", "libusb_alloc_transfer failed")
+                buf = ctypes.create_string_buffer(max(1, mps * pkt_count))
+                xfer.contents.dev_handle = self._handle
+                xfer.contents.endpoint = ep
+                xfer.contents.type = LIBUSB_TRANSFER_TYPE_ISOCHRONOUS
+                xfer.contents.timeout = DEFAULT_ISOCH_DRAIN_TIMEOUT_MS
+                xfer.contents.buffer = ctypes.addressof(buf)
+                xfer.contents.num_iso_packets = pkt_count
+                xfer.contents.callback = cb_func
+                entry = {
+                    "role": role,
+                    "xfer": xfer,
+                    "buf": buf,
+                    "pkt_count": pkt_count,
+                }
+                active_transfers[ctypes.addressof(xfer.contents)] = entry
+                if role == "out":
+                    _prepare_out_urb(entry)
+                else:
+                    _prepare_in_urb(entry, mps, pkt_count)
+                rc = self._lib.libusb_submit_transfer(xfer)
+                if rc != LIBUSB_SUCCESS:
+                    _raise_libusb_error(rc, f"libusb_submit_transfer({role} EP 0x{ep:02X})")
+                inflight += 1
+                if role != "fb":
+                    stats["packets_submitted"] += pkt_count
+
+        try:
+            if out_ep is not None and out_mps > 0:
+                _alloc_and_submit("out", out_ep, out_mps, packets_per_urb)
+            if in_ep is not None and in_mps > 0:
+                _alloc_and_submit("in", in_ep, in_mps, packets_per_urb)
+            if fb_ep is not None and fb_mps > 0:
+                _alloc_and_submit("fb", fb_ep, fb_mps, max(1, packets_per_urb // 4))
+
+            tv = _Timeval(0, 20_000)  # 20 ms poll slice
+            while not self._stop_requested and time.monotonic() < end_time and inflight > 0:
+                self._lib.libusb_handle_events_timeout_completed(
+                    self._ctx, ctypes.byref(tv), None
+                )
+        finally:
+            stopping = True
+            for entry in active_transfers.values():
+                self._lib.libusb_cancel_transfer(entry["xfer"])
+
+            drain_deadline = time.monotonic() + (DEFAULT_ISOCH_DRAIN_TIMEOUT_MS / 1000.0)
+            drain_tv = _Timeval(0, 20_000)
+            while inflight > 0 and time.monotonic() < drain_deadline:
+                self._lib.libusb_handle_events_timeout_completed(
+                    self._ctx, ctypes.byref(drain_tv), None
+                )
+
+            for entry in active_transfers.values():
+                self._lib.libusb_free_transfer(entry["xfer"])
+            active_transfers.clear()
+
+        elapsed = max(0.001, time.monotonic() - start_time)
+        if stats["total_frames"] > 0:
+            stats["measured_rate_hz"] = stats["total_frames"] / elapsed
+        return stats
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            for if_num in sorted(self._streaming_interfaces):
+                try:
+                    self._lib.libusb_set_interface_alt_setting(self._handle, if_num, 0)
+                except Exception:  # noqa: BLE001
+                    pass
+            for if_num in reversed(self._claimed_interfaces):
+                try:
+                    self._lib.libusb_release_interface(self._handle, if_num)
+                except Exception:  # noqa: BLE001
+                    pass
+            for if_num in reversed(self._detached_interfaces):
+                try:
+                    self._lib.libusb_attach_kernel_driver(self._handle, if_num)
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            if self._handle:
+                self._lib.libusb_close(self._handle)
+                self._handle = None
+            if self._ctx:
+                self._lib.libusb_exit(self._ctx)
+                self._ctx = None
+            self._restore_signal_handlers()
+
+    def __enter__(self) -> LibusbIsochSession:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+
+class LinuxLibusbBackend:
+    """Linux ProbeBackend backed by lazily-loaded libusb-1.0.so.0 + /proc/asound & sysfs."""
+
+    def __init__(self) -> None:
+        self._lib: Optional[ctypes.CDLL] = None
+
+    def _ensure_libusb(self) -> ctypes.CDLL:
+        if self._lib is None:
+            self._lib = _load_libusb_cdll()
+        return self._lib
+
+    def _open_matching_device(
+        self,
+        vid: int,
+        pid: int,
+        bus: Optional[int] = None,
+        addr: Optional[int] = None,
+    ) -> tuple[ctypes.CDLL, ctypes.c_void_p, ctypes.c_void_p, DeviceInfo]:
+        lib = self._ensure_libusb()
+        ctx = ctypes.c_void_p()
+        rc = lib.libusb_init(ctypes.byref(ctx))
+        if rc != LIBUSB_SUCCESS:
+            _raise_libusb_error(rc, "libusb_init")
+
+        dev_list = ctypes.POINTER(ctypes.c_void_p)()
+        count = lib.libusb_get_device_list(ctx, ctypes.byref(dev_list))
+        if count < 0:
+            lib.libusb_exit(ctx)
+            _raise_libusb_error(int(count), "libusb_get_device_list")
+
+        found_result: Optional[tuple[ctypes.CDLL, ctypes.c_void_p, ctypes.c_void_p, DeviceInfo]] = None
+        try:
+            for i in range(count):
+                dev = dev_list[i]
+                desc = _LibusbDeviceDescriptor()
+                if lib.libusb_get_device_descriptor(dev, ctypes.byref(desc)) != LIBUSB_SUCCESS:
+                    continue
+                if desc.idVendor != vid or desc.idProduct != pid:
+                    continue
+                dev_bus = int(lib.libusb_get_bus_number(dev))
+                dev_addr = int(lib.libusb_get_device_address(dev))
+                if bus is not None and dev_bus != bus:
+                    continue
+                if addr is not None and dev_addr != addr:
+                    continue
+
+                handle = ctypes.c_void_p()
+                rc = lib.libusb_open(dev, ctypes.byref(handle))
+                if rc != LIBUSB_SUCCESS:
+                    _raise_libusb_error(rc, f"libusb_open({vid:04X}:{pid:04X})")
+
+                speed_code = lib.libusb_get_device_speed(dev)
+                info = DeviceInfo(
+                    vid=desc.idVendor,
+                    pid=desc.idProduct,
+                    bcd_device=desc.bcdDevice,
+                    bcd_usb=desc.bcdUSB,
+                    speed=LIBUSB_SPEED_MAP.get(speed_code, "Unknown"),
+                    device_class=desc.bDeviceClass,
+                    device_subclass=desc.bDeviceSubClass,
+                    device_protocol=desc.bDeviceProtocol,
+                    max_packet_size0=desc.bMaxPacketSize0,
+                    manufacturer=self._read_ascii_string(lib, handle, desc.iManufacturer),
+                    product=self._read_ascii_string(lib, handle, desc.iProduct),
+                    serial=self._read_ascii_string(lib, handle, desc.iSerialNumber),
+                    bus=dev_bus,
+                    address=dev_addr,
+                )
+                found_result = (lib, ctx, handle, info)
+                break
+        except Exception:
+            lib.libusb_free_device_list(dev_list, 1)
+            lib.libusb_exit(ctx)
+            raise
+
+        lib.libusb_free_device_list(dev_list, 1)
+        if found_result is not None:
+            return found_result
+        lib.libusb_exit(ctx)
+        raise UsbTransportError("NO_DEVICE", f"USB device {vid:04X}:{pid:04X} not found")
+
+    @staticmethod
+    def _read_ascii_string(
+        lib: ctypes.CDLL, handle: ctypes.c_void_p, index: int
+    ) -> Optional[str]:
+        if index == 0:
+            return None
+        buf = ctypes.create_string_buffer(256)
+        rc = lib.libusb_get_string_descriptor_ascii(handle, index, buf, len(buf))
+        if rc <= 0:
+            return None
+        return buf.raw[:rc].decode("ascii", errors="replace").strip()
+
+    def list_devices(self) -> list[DeviceInfo]:
+        lib = self._ensure_libusb()
+        ctx = ctypes.c_void_p()
+        rc = lib.libusb_init(ctypes.byref(ctx))
+        if rc != LIBUSB_SUCCESS:
+            _raise_libusb_error(rc, "libusb_init")
+
+        dev_list = ctypes.POINTER(ctypes.c_void_p)()
+        count = lib.libusb_get_device_list(ctx, ctypes.byref(dev_list))
+        if count < 0:
+            lib.libusb_exit(ctx)
+            _raise_libusb_error(int(count), "libusb_get_device_list")
+
+        devices: list[DeviceInfo] = []
+        try:
+            for i in range(count):
+                dev = dev_list[i]
+                desc = _LibusbDeviceDescriptor()
+                if lib.libusb_get_device_descriptor(dev, ctypes.byref(desc)) != LIBUSB_SUCCESS:
+                    continue
+                speed_code = lib.libusb_get_device_speed(dev)
+                info = DeviceInfo(
+                    vid=desc.idVendor,
+                    pid=desc.idProduct,
+                    bcd_device=desc.bcdDevice,
+                    bcd_usb=desc.bcdUSB,
+                    speed=LIBUSB_SPEED_MAP.get(speed_code, "Unknown"),
+                    device_class=desc.bDeviceClass,
+                    device_subclass=desc.bDeviceSubClass,
+                    device_protocol=desc.bDeviceProtocol,
+                    max_packet_size0=desc.bMaxPacketSize0,
+                    bus=int(lib.libusb_get_bus_number(dev)),
+                    address=int(lib.libusb_get_device_address(dev)),
+                )
+                handle = ctypes.c_void_p()
+                if lib.libusb_open(dev, ctypes.byref(handle)) == LIBUSB_SUCCESS:
+                    try:
+                        info.manufacturer = self._read_ascii_string(
+                            lib, handle, desc.iManufacturer
+                        )
+                        info.product = self._read_ascii_string(
+                            lib, handle, desc.iProduct
+                        )
+                        info.serial = self._read_ascii_string(
+                            lib, handle, desc.iSerialNumber
+                        )
+                    finally:
+                        lib.libusb_close(handle)
+                devices.append(info)
+        finally:
+            lib.libusb_free_device_list(dev_list, 1)
+            lib.libusb_exit(ctx)
+        return devices
+
+    def read_descriptors(
+        self,
+        vid: int,
+        pid: int,
+        bus: Optional[int] = None,
+        addr: Optional[int] = None,
+    ) -> tuple[DeviceInfo, ParsedDescriptors]:
+        lib, ctx, handle, info = self._open_matching_device(vid, pid, bus=bus, addr=addr)
+        transport = LibusbControlTransport(lib, ctx, handle)
+        try:
+            # Standard GET_DESCRIPTOR: Device (0x0100) and Configuration (0x0200)
+            raw_dev = transport.control_in(0x80, 0x06, 0x0100, 0, 18)
+            cfg_hdr = transport.control_in(0x80, 0x06, 0x0200, 0, 9)
+            total_len = int.from_bytes(cfg_hdr[2:4], "little") if len(cfg_hdr) >= 4 else 9
+            raw_cfg = transport.control_in(0x80, 0x06, 0x0200, 0, total_len)
+
+            parsed = parse_config_descriptor(raw_cfg)
+            parsed.raw_device_hex = raw_dev.hex()
+            return info, parsed
+        finally:
+            transport.close()
+
+    def probe_os_stack(
+        self,
+        device: DeviceInfo,
+        parsed: ParsedDescriptors,
+    ) -> OsStackReport:
+        return collect_linux_os_stack(device.vid, device.pid)
+
+    def open_control_transport(
+        self,
+        device: DeviceInfo,
+        parsed: ParsedDescriptors,
+    ) -> Optional[ControlTransport]:
+        try:
+            lib, ctx, handle, _ = self._open_matching_device(
+                device.vid, device.pid, bus=device.bus, addr=device.address
+            )
+            return LibusbControlTransport(lib, ctx, handle)
+        except UsbTransportError:
+            return None
+
+    def probe_isoch_streaming(
+        self,
+        device: DeviceInfo,
+        parsed: ParsedDescriptors,
+        rates: Optional[list[int]] = None,
+        duration_s: float = 1.0,
+    ) -> IsochProbeReport:
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            return IsochProbeReport(
+                executed=False,
+                skip_reason="Active isochronous probing requires root privileges on Linux",
+            )
+
+        try:
+            lib, ctx, handle, _ = self._open_matching_device(
+                device.vid, device.pid, bus=device.bus, addr=device.address
+            )
+        except UsbTransportError as exc:
+            return IsochProbeReport(
+                executed=False,
+                skip_reason=f"Could not open USB device for isoch probe: {exc.code}",
+            )
+
+        summary = analyze_architecture(device, parsed)
+        if_nums = sorted(
+            {
+                *parsed.ac_interfaces,
+                *(iface.if_num for iface in parsed.audio_interfaces),
+            }
+        )
+        drift_s = int(max(0, round(duration_s)))
+        with LibusbIsochSession(lib, ctx, handle, if_nums) as session:
+            return run_active_isoch_probe(
+                session,
+                parsed,
+                summary,
+                speed=device.speed,
+                rates=rates,
+                drift_seconds=drift_s,
+            )
+
+
+assert isinstance(LinuxLibusbBackend(), ProbeBackend)
