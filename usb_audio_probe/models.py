@@ -128,6 +128,7 @@ class HidInterfaceInfo:
 @dataclass
 class ParsedDescriptors:
     uac_version: str = "unknown"
+    ac_bcd_adc: int = 0
     raw_device_hex: str = ""
     raw_config_hex: str = ""
     raw_bos_hex: Optional[str] = None
