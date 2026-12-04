@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "usb-audio-probe"
+version = "0.1.0"
+description = "Cross-platform USB Audio Class 1.0/2.0 behavioral probing and reconnaissance tool"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+usb-audio-probe = "usb_audio_probe.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["usb_audio_probe*"]
