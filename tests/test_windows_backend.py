@@ -7,10 +7,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from usb_audio_probe.backends import windows as win_backend
 from usb_audio_probe.backends.base import ControlTransport, ProbeBackend, UsbTransportError
 from usb_audio_probe.backends.windows import (
     HIDD_ATTRIBUTES,
     HIDP_CAPS,
+    HIDP_STATUS_SUCCESS,
     KSPROPERTY_DESCRIPTION,
     KSPROPERTY_MEMBERSHEADER,
     KSPROPERTY_STEPPING_LONG,
@@ -18,12 +20,15 @@ from usb_audio_probe.backends.windows import (
     WinUsbControlTransport,
     WindowsBackend,
     _PROPVARIANT_BLOB,
+    _enrich_hid_interfaces_win32,
     _normalize_container_id,
     _select_wasapi_endpoint_match,
     build_hidp_interface_info,
+    merge_hidp_caps,
     parse_ks_stepping_long_range,
 )
-from usb_audio_probe.models import DeviceInfo, ParsedDescriptors
+from usb_audio_probe.descriptors.quirks import analyze_architecture
+from usb_audio_probe.models import DeviceInfo, HidInterfaceInfo, ParsedDescriptors
 
 
 class TestWindowsBackend(unittest.TestCase):
@@ -211,6 +216,96 @@ class TestWindowsBackend(unittest.TestCase):
             ),
             0,
         )
+
+    def test_enrich_hid_interfaces_aggregates_multi_collection_tlcs_for_quirks(self) -> None:
+        # Simulate Vendor 0xFF00 TLC enumerated first, followed by Consumer Control 0x000C TLC on MI_03
+        tlcs = [
+            (
+                r"\\?\hid#vid_1234&pid_5678&mi_03&col01",
+                r"HID\VID_1234&PID_5678&MI_03&COL01\7&1",
+                HIDP_CAPS(
+                    Usage=0x0001,
+                    UsagePage=0xFF00,
+                    InputReportByteLength=16,
+                    OutputReportByteLength=16,
+                    FeatureReportByteLength=64,
+                ),
+            ),
+            (
+                r"\\?\hid#vid_1234&pid_5678&mi_03&col02",
+                r"HID\VID_1234&PID_5678&MI_03&COL02\7&2",
+                HIDP_CAPS(
+                    Usage=0x0001,
+                    UsagePage=0x000C,
+                    InputReportByteLength=4,
+                    OutputReportByteLength=0,
+                    FeatureReportByteLength=0,
+                ),
+            ),
+        ]
+        caps_by_handle = {100 + i: tlc[2] for i, tlc in enumerate(tlcs)}
+        path_to_handle = {tlc[0]: 100 + i for i, tlc in enumerate(tlcs)}
+
+        fake_k32 = mock.MagicMock()
+        fake_k32.CreateFileW.side_effect = lambda path, *args: path_to_handle[path]
+
+        fake_hid = mock.MagicMock()
+
+        def fake_get_attrs(h_hid: int, attrs_ptr: object) -> int:
+            attrs = attrs_ptr._obj  # type: ignore[attr-defined]
+            attrs.VendorID = 0x1234
+            attrs.ProductID = 0x5678
+            return 1
+
+        def fake_get_ppd(h_hid: int, ppd_ptr: object) -> int:
+            ppd_ptr._obj.value = h_hid  # type: ignore[attr-defined]
+            return 1
+
+        def fake_get_caps(ppd: ctypes.c_void_p, caps_ptr: object) -> int:
+            src = caps_by_handle[int(ppd.value or 0)]
+            ctypes.memmove(caps_ptr, ctypes.byref(src), ctypes.sizeof(HIDP_CAPS))
+            return HIDP_STATUS_SUCCESS
+
+        fake_hid.HidD_GetAttributes.side_effect = fake_get_attrs
+        fake_hid.HidD_GetPreparsedData.side_effect = fake_get_ppd
+        fake_hid.HidP_GetCaps.side_effect = fake_get_caps
+
+        parsed = ParsedDescriptors(hid_interfaces=[HidInterfaceInfo(if_num=3)])
+        with mock.patch.object(
+            win_backend, "_setup_win32_apis", return_value=(fake_k32, mock.MagicMock())
+        ), mock.patch.object(
+            win_backend, "_setup_hid_api", return_value=fake_hid
+        ), mock.patch.object(
+            win_backend,
+            "enum_device_interfaces",
+            return_value=[(p, inst) for p, inst, _ in tlcs],
+        ):
+            _enrich_hid_interfaces_win32(0x1234, 0x5678, parsed)
+
+        self.assertEqual(len(parsed.hid_interfaces), 1)
+        caps = parsed.hid_interfaces[0].parsed_caps
+        self.assertEqual(len(caps["collections"]), 2)
+        self.assertEqual(caps["vendor_usage_pages"], [0xFF00])
+        self.assertEqual(caps["usage_pages"], [0x000C, 0xFF00])
+        self.assertEqual(caps["input_report_byte_length"], 16)
+        self.assertEqual(caps["output_report_byte_length"], 16)
+        self.assertEqual(caps["feature_report_byte_length"], 64)
+
+        # quirks.py must still detect the 0xFF00 vendor HID sidechannel
+        summary = analyze_architecture(DeviceInfo(vid=0x1234, pid=0x5678), parsed)
+        joined = "\n".join(summary.hidden_features)
+        self.assertIn("vendor HID sidechannel", joined)
+        self.assertIn("0xFF00", joined)
+
+        # Also verify reverse enumeration order (Consumer first, Vendor second) via merge_hidp_caps
+        merged_rev = merge_hidp_caps(
+            {"usage_page": 0x000C, "usage": 1, "input_report_byte_length": 4, "feature_report_byte_length": 0},
+            {"usage_page": 0xFF01, "usage": 1, "input_report_byte_length": 2, "feature_report_byte_length": 32},
+        )
+        self.assertEqual(len(merged_rev["collections"]), 2)
+        self.assertEqual(merged_rev["vendor_usage_pages"], [0xFF01])
+        self.assertEqual(merged_rev["input_report_byte_length"], 4)
+        self.assertEqual(merged_rev["feature_report_byte_length"], 32)
 
 
 if __name__ == "__main__":

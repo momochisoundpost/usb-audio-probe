@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 from usb_audio_probe.backends.base import ControlTransport, ProbeBackend, UsbTransportError
 from usb_audio_probe.backends.linux_os import collect_linux_os_stack
+from usb_audio_probe.descriptors.hid import parse_hid_report_descriptor
 from usb_audio_probe.descriptors.parser import parse_config_descriptor
 from usb_audio_probe.descriptors.quirks import analyze_architecture
 from usb_audio_probe.models import (
@@ -96,6 +97,46 @@ class _LibusbDeviceDescriptor(ctypes.Structure):
         ("iProduct", ctypes.c_uint8),
         ("iSerialNumber", ctypes.c_uint8),
         ("bNumConfigurations", ctypes.c_uint8),
+    ]
+
+
+class _LibusbInterfaceDescriptor(ctypes.Structure):
+    _fields_ = [
+        ("bLength", ctypes.c_uint8),
+        ("bDescriptorType", ctypes.c_uint8),
+        ("bInterfaceNumber", ctypes.c_uint8),
+        ("bAlternateSetting", ctypes.c_uint8),
+        ("bNumEndpoints", ctypes.c_uint8),
+        ("bInterfaceClass", ctypes.c_uint8),
+        ("bInterfaceSubClass", ctypes.c_uint8),
+        ("bInterfaceProtocol", ctypes.c_uint8),
+        ("iInterface", ctypes.c_uint8),
+        ("endpoint", ctypes.c_void_p),
+        ("extra", ctypes.c_void_p),
+        ("extra_length", ctypes.c_int),
+    ]
+
+
+class _LibusbInterface(ctypes.Structure):
+    _fields_ = [
+        ("altsetting", ctypes.POINTER(_LibusbInterfaceDescriptor)),
+        ("num_altsetting", ctypes.c_int),
+    ]
+
+
+class _LibusbConfigDescriptor(ctypes.Structure):
+    _fields_ = [
+        ("bLength", ctypes.c_uint8),
+        ("bDescriptorType", ctypes.c_uint8),
+        ("wTotalLength", ctypes.c_uint16),
+        ("bNumInterfaces", ctypes.c_uint8),
+        ("bConfigurationValue", ctypes.c_uint8),
+        ("iConfiguration", ctypes.c_uint8),
+        ("bmAttributes", ctypes.c_uint8),
+        ("MaxPower", ctypes.c_uint8),
+        ("interface", ctypes.POINTER(_LibusbInterface)),
+        ("extra", ctypes.c_void_p),
+        ("extra_length", ctypes.c_int),
     ]
 
 
@@ -188,6 +229,24 @@ def _configure_libusb_prototypes(lib: ctypes.CDLL) -> None:
     ]
     lib.libusb_get_device_descriptor.restype = ctypes.c_int
 
+    lib.libusb_get_active_config_descriptor.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(_LibusbConfigDescriptor)),
+    ]
+    lib.libusb_get_active_config_descriptor.restype = ctypes.c_int
+
+    lib.libusb_get_config_descriptor.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint8,
+        ctypes.POINTER(ctypes.POINTER(_LibusbConfigDescriptor)),
+    ]
+    lib.libusb_get_config_descriptor.restype = ctypes.c_int
+
+    lib.libusb_free_config_descriptor.argtypes = [
+        ctypes.POINTER(_LibusbConfigDescriptor),
+    ]
+    lib.libusb_free_config_descriptor.restype = None
+
     lib.libusb_get_bus_number.argtypes = [ctypes.c_void_p]
     lib.libusb_get_bus_number.restype = ctypes.c_uint8
 
@@ -273,14 +332,98 @@ def _get_iso_packet_array(
     return (_LibusbIsoPacketDescriptor * num_packets).from_address(arr_addr)
 
 
-class LibusbControlTransport:
-    """Read-only EP0 control-IN transport backed by libusb-1.0."""
+def _device_has_audio_interface(lib: Any, dev: Any) -> bool:
+    """Return True if the libusb device's active (or first) config exposes an Audio (0x01) interface."""
+    cfg_ptr = ctypes.POINTER(_LibusbConfigDescriptor)()
+    rc = lib.libusb_get_active_config_descriptor(dev, ctypes.byref(cfg_ptr))
+    if rc != LIBUSB_SUCCESS:
+        if hasattr(lib, "libusb_get_config_descriptor"):
+            rc = lib.libusb_get_config_descriptor(dev, 0, ctypes.byref(cfg_ptr))
+        if rc != LIBUSB_SUCCESS:
+            return False
+    if not cfg_ptr:
+        return False
+    try:
+        cfg = cfg_ptr.contents
+        for if_idx in range(cfg.bNumInterfaces):
+            iface = cfg.interface[if_idx]
+            for alt_idx in range(iface.num_altsetting):
+                if iface.altsetting[alt_idx].bInterfaceClass == 0x01:
+                    return True
+        return False
+    finally:
+        lib.libusb_free_config_descriptor(cfg_ptr)
 
-    def __init__(self, lib: ctypes.CDLL, ctx: ctypes.c_void_p, handle: ctypes.c_void_p) -> None:
+
+class LibusbControlTransport:
+    """Read-only EP0 control-IN transport backed by libusb-1.0 with interface claim/reattach."""
+
+    def __init__(
+        self,
+        lib: ctypes.CDLL,
+        ctx: ctypes.c_void_p,
+        handle: ctypes.c_void_p,
+        interfaces: Optional[list[int]] = None,
+    ) -> None:
         self._lib = lib
         self._ctx = ctx
         self._handle = handle
+        self._interfaces = sorted(set(interfaces)) if interfaces else []
+        self._detached_interfaces: list[int] = []
+        self._claimed_interfaces: list[int] = []
+        self._stop_requested = False
         self._closed = False
+        self._prev_sigint: Any = None
+        self._prev_sigterm: Any = None
+        self._signals_installed = False
+
+        if self._interfaces:
+            self._install_signal_handlers()
+            try:
+                for if_num in self._interfaces:
+                    active = self._lib.libusb_kernel_driver_active(self._handle, if_num)
+                    if active == 1:
+                        rc = self._lib.libusb_detach_kernel_driver(self._handle, if_num)
+                        if rc != LIBUSB_SUCCESS:
+                            _raise_libusb_error(rc, f"detach kernel driver IF {if_num}")
+                        self._detached_interfaces.append(if_num)
+                    rc = self._lib.libusb_claim_interface(self._handle, if_num)
+                    if rc != LIBUSB_SUCCESS:
+                        _raise_libusb_error(rc, f"claim interface IF {if_num}")
+                    self._claimed_interfaces.append(if_num)
+            except Exception:
+                self.close()
+                raise
+
+    def _install_signal_handlers(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        try:
+            self._prev_sigint = signal.getsignal(signal.SIGINT)
+            self._prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGINT, self._handle_signal)
+            signal.signal(signal.SIGTERM, self._handle_signal)
+            self._signals_installed = True
+        except (ValueError, OSError):
+            self._signals_installed = False
+
+    def _restore_signal_handlers(self) -> None:
+        if not self._signals_installed:
+            return
+        try:
+            if self._prev_sigint is not None:
+                signal.signal(signal.SIGINT, self._prev_sigint)
+            if self._prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, self._prev_sigterm)
+        except (ValueError, OSError):
+            pass
+        self._signals_installed = False
+
+    def _handle_signal(self, signum: int, frame: Any) -> None:
+        if self._stop_requested or self._closed:
+            return
+        self._stop_requested = True
+        raise KeyboardInterrupt(f"Signal {signum} received during EP0 control probe")
 
     def control_in(
         self,
@@ -309,14 +452,29 @@ class LibusbControlTransport:
         return buf.raw[:rc]
 
     def close(self) -> None:
-        if not self._closed:
-            self._closed = True
+        if self._closed:
+            return
+        self._stop_requested = True
+        self._closed = True
+        try:
+            for if_num in reversed(self._claimed_interfaces):
+                try:
+                    self._lib.libusb_release_interface(self._handle, if_num)
+                except Exception:  # noqa: BLE001
+                    pass
+            for if_num in reversed(self._detached_interfaces):
+                try:
+                    self._lib.libusb_attach_kernel_driver(self._handle, if_num)
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
             if self._handle:
                 self._lib.libusb_close(self._handle)
                 self._handle = None
             if self._ctx:
                 self._lib.libusb_exit(self._ctx)
                 self._ctx = None
+            self._restore_signal_handlers()
 
     def __enter__(self) -> LibusbControlTransport:
         return self
@@ -818,6 +976,8 @@ class LinuxLibusbBackend:
                 desc = _LibusbDeviceDescriptor()
                 if lib.libusb_get_device_descriptor(dev, ctypes.byref(desc)) != LIBUSB_SUCCESS:
                     continue
+                if not _device_has_audio_interface(lib, dev):
+                    continue
                 speed_code = lib.libusb_get_device_speed(dev)
                 info = DeviceInfo(
                     vid=desc.idVendor,
@@ -870,9 +1030,97 @@ class LinuxLibusbBackend:
 
             parsed = parse_config_descriptor(raw_cfg)
             parsed.raw_device_hex = raw_dev.hex()
+
+            # Collect USB string descriptors (1..31 + any explicitly referenced indices)
+            str_indices: set[int] = set(range(1, 32))
+            if len(raw_dev) >= 17:
+                for idx in (raw_dev[14], raw_dev[15], raw_dev[16]):
+                    if idx > 0:
+                        str_indices.add(idx)
+            off = 0
+            while off + 2 <= len(raw_cfg):
+                blen = raw_cfg[off]
+                btype = raw_cfg[off + 1]
+                if blen < 2 or off + blen > len(raw_cfg):
+                    break
+                if btype == 0x02 and blen >= 7 and raw_cfg[off + 6] > 0:
+                    str_indices.add(raw_cfg[off + 6])
+                elif btype == 0x04 and blen >= 9 and raw_cfg[off + 8] > 0:
+                    str_indices.add(raw_cfg[off + 8])
+                elif btype == 0x0B and blen >= 8 and raw_cfg[off + 7] > 0:
+                    str_indices.add(raw_cfg[off + 7])
+                off += blen
+
+            strings: dict[int, str] = {}
+            for idx in sorted(str_indices):
+                val = self._read_ascii_string(lib, handle, idx)
+                if val:
+                    strings[idx] = val
+            parsed.strings = strings
+            if len(raw_dev) >= 17:
+                if not info.manufacturer and raw_dev[14] in strings:
+                    info.manufacturer = strings[raw_dev[14]]
+                if not info.product and raw_dev[15] in strings:
+                    info.product = strings[raw_dev[15]]
+                if not info.serial and raw_dev[16] in strings:
+                    info.serial = strings[raw_dev[16]]
+
+            # Fetch & parse HID Report Descriptors (GET_DESCRIPTOR 0x2200) per HID interface
+            for hid_if in parsed.hid_interfaces:
+                self._fetch_hid_report_descriptor(lib, handle, transport, hid_if)
+
             return info, parsed
         finally:
             transport.close()
+
+    @staticmethod
+    def _fetch_hid_report_descriptor(
+        lib: Any,
+        handle: ctypes.c_void_p,
+        transport: LibusbControlTransport,
+        hid_if: Any,
+    ) -> None:
+        report_len = 4096
+        hid_desc = hid_if.parsed_caps.get("hid_descriptor")
+        if isinstance(hid_desc, dict):
+            for sub in hid_desc.get("descriptors", []):
+                if isinstance(sub, dict) and sub.get("type") == 0x22 and sub.get("length", 0) > 0:
+                    report_len = int(sub["length"])
+                    break
+
+        detached = False
+        claimed = False
+        if_num = hid_if.if_num
+        try:
+            active = lib.libusb_kernel_driver_active(handle, if_num)
+            if active == 1:
+                rc = lib.libusb_detach_kernel_driver(handle, if_num)
+                if rc != LIBUSB_SUCCESS:
+                    _raise_libusb_error(rc, f"detach kernel driver HID IF {if_num}")
+                detached = True
+            rc = lib.libusb_claim_interface(handle, if_num)
+            if rc != LIBUSB_SUCCESS:
+                _raise_libusb_error(rc, f"claim HID IF {if_num}")
+            claimed = True
+
+            raw_hid = transport.control_in(0x81, 0x06, 0x2200, if_num, report_len)
+            if raw_hid:
+                hid_if.raw_descriptor_hex = raw_hid.hex()
+                hid_if.source = "raw_descriptor"
+                hid_if.parsed_caps.update(parse_hid_report_descriptor(raw_hid))
+        except Exception as exc:  # noqa: BLE001
+            hid_if.error = str(exc)
+        finally:
+            if claimed:
+                try:
+                    lib.libusb_release_interface(handle, if_num)
+                except Exception:  # noqa: BLE001
+                    pass
+            if detached:
+                try:
+                    lib.libusb_attach_kernel_driver(handle, if_num)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def probe_os_stack(
         self,
@@ -886,13 +1134,21 @@ class LinuxLibusbBackend:
         device: DeviceInfo,
         parsed: ParsedDescriptors,
     ) -> Optional[ControlTransport]:
-        try:
-            lib, ctx, handle, _ = self._open_matching_device(
-                device.vid, device.pid, bus=device.bus, addr=device.address
-            )
-            return LibusbControlTransport(lib, ctx, handle)
-        except UsbTransportError:
-            return None
+        lib, ctx, handle, _ = self._open_matching_device(
+            device.vid, device.pid, bus=device.bus, addr=device.address
+        )
+        if_nums = sorted(
+            {
+                *parsed.ac_interfaces,
+                *(hid.if_num for hid in parsed.hid_interfaces),
+                *(
+                    int(dfu["if_num"])
+                    for dfu in parsed.dfu_interfaces
+                    if isinstance(dfu.get("if_num"), int)
+                ),
+            }
+        )
+        return LibusbControlTransport(lib, ctx, handle, interfaces=if_nums)
 
     def probe_isoch_streaming(
         self,

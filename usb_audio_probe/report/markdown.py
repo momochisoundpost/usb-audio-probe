@@ -652,6 +652,69 @@ def _render_section_7_os_stack(dossier: ProbeDossier) -> list[str]:
             )
             if matrix:
                 lines.append(f"  - format_matrix: `{json.dumps(matrix, sort_keys=True)}`")
+
+            rate_switches = ep.get("rate_switch_latencies")
+            if rate_switches:
+                lines.append("")
+                lines.append(f"#### WASAPI Rate-Switch Latencies (`{name}`)")
+                lines.append("| Rate (Hz) | Status | Latency (ms) | Error / HRESULT |")
+                lines.append("|---|---|---|---|")
+                for sw in rate_switches:
+                    sr = sw.get("rate")
+                    ok = sw.get("ok")
+                    ms = sw.get("ms")
+                    hr = sw.get("hr")
+                    status_txt = "OK" if ok else "Failed"
+                    ms_txt = f"{ms:.2f}" if isinstance(ms, (int, float)) else "-"
+                    hr_txt = f"`{_md_cell(hr)}`" if hr else "-"
+                    lines.append(
+                        f"| {_md_cell(sr)} | {status_txt} | {ms_txt} | {hr_txt} |"
+                    )
+
+            drift = ep.get("simultaneous_drift")
+            if isinstance(drift, dict) and drift:
+                lines.append("")
+                lines.append(f"#### WASAPI Simultaneous Full-Duplex Drift (`{name}`)")
+                if not drift.get("ok", True):
+                    lines.append(
+                        f"- **Status:** Failed (`{_md_cell(drift.get('error'))}`)"
+                    )
+                else:
+                    mode_txt = _md_cell(drift.get("mode", "Exclusive"))
+                    nom_hz = drift.get("nominal_hz")
+                    meas_s = drift.get("measured_seconds")
+                    pb_hz = drift.get("pb_actual_hz")
+                    cap_hz = drift.get("cap_actual_hz")
+                    rel_ppm = drift.get("rel_drift_ppm")
+                    cap_stalled = bool(drift.get("cap_stalled"))
+                    cap_note = drift.get("cap_note")
+
+                    pb_hz_txt = (
+                        f"{pb_hz:.4f} Hz" if isinstance(pb_hz, (int, float)) else "Unavailable"
+                    )
+                    cap_hz_txt = (
+                        f"{cap_hz:.4f} Hz" if isinstance(cap_hz, (int, float)) else "Unavailable"
+                    )
+                    rel_ppm_txt = (
+                        f"{rel_ppm:.2f} ppm" if isinstance(rel_ppm, (int, float)) else "Unavailable"
+                    )
+                    nom_txt = f"{nom_hz} Hz" if nom_hz is not None else "Unavailable"
+                    dur_txt = f"{meas_s} s" if meas_s is not None else "Unavailable"
+
+                    lines.append(
+                        f"- **Mode:** `{mode_txt}` | **Nominal:** {nom_txt} | "
+                        f"**Duration:** {dur_txt}"
+                    )
+                    lines.append(
+                        f"- **Playback Actual:** {pb_hz_txt} | "
+                        f"**Capture Actual:** {cap_hz_txt} | "
+                        f"**Relative Drift:** {rel_ppm_txt}"
+                    )
+                    if cap_stalled:
+                        note_part = f" ({_md_cell(cap_note)})" if cap_note else ""
+                        lines.append(f"- **Capture Stalled:** `True`{note_part}")
+                    else:
+                        lines.append("- **Capture Stalled:** `False`")
         lines.append("")
 
     if os_stack.notes:

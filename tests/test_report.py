@@ -270,6 +270,69 @@ class TestMarkdownReport(unittest.TestCase):
         self.assertIn("Skipped", md)
         self.assertIn("Unavailable", md)
 
+    def test_markdown_renders_wasapi_rate_switch_and_simultaneous_drift(self) -> None:
+        dossier = _build_rich_xmos_dossier()
+        assert dossier.os_stack is not None
+        dossier.os_stack.wasapi_endpoints = [
+            {
+                "direction": "render",
+                "name": "Speakers (Reference DSD DAC)",
+                "mix_format": {"rate": 48000, "bits": 24, "channels": 2},
+                "volume": {"ok": True, "cur_db": -6.0, "mute": False},
+                "rate_switch_latencies": [
+                    {"rate": 44100, "ok": True, "ms": 14.25},
+                    {"rate": 192000, "ok": False, "hr": "0x88890008"},
+                ],
+                "simultaneous_drift": {
+                    "ok": True,
+                    "mode": "Exclusive(EventCallback)",
+                    "nominal_hz": 48000,
+                    "measured_seconds": 15.0,
+                    "pb_actual_hz": 48001.25,
+                    "cap_actual_hz": 47999.75,
+                    "rel_drift_ppm": -31.25,
+                    "cap_stalled": False,
+                },
+            },
+            {
+                "direction": "render",
+                "name": "Speakers (Stalled Capture DAC)",
+                "mix_format": {"rate": 48000, "bits": 16, "channels": 2},
+                "volume": {"ok": True, "cur_db": 0.0, "mute": False},
+                "simultaneous_drift": {
+                    "ok": True,
+                    "mode": "Exclusive(EventCallback)",
+                    "nominal_hz": 48000,
+                    "measured_seconds": 15.0,
+                    "pb_actual_hz": 48000.5,
+                    "cap_stalled": True,
+                    "cap_note": "Capture endpoint stalled at 0 packets in WASAPI Exclusive EventCallback mode.",
+                },
+            },
+        ]
+
+        md = render_markdown_report(dossier)
+        sec7_start = md.find("## 7. OS Audio Stack View")
+        sec8_start = md.find("## 8. Raw Configuration & Unparsed Descriptors (Hex)")
+        sec7 = md[sec7_start:sec8_start]
+
+        # Rate-switch latency table
+        self.assertIn("WASAPI Rate-Switch Latencies", sec7)
+        self.assertIn("| 44100 | OK | 14.25 | - |", sec7)
+        self.assertIn("| 192000 | Failed | - | `0x88890008` |", sec7)
+
+        # Simultaneous drift (normal + stalled capture)
+        self.assertIn("WASAPI Simultaneous Full-Duplex Drift", sec7)
+        self.assertIn("48001.2500 Hz", sec7)
+        self.assertIn("47999.7500 Hz", sec7)
+        self.assertIn("-31.25 ppm", sec7)
+        self.assertIn("**Capture Stalled:** `False`", sec7)
+        self.assertIn("**Capture Stalled:** `True`", sec7)
+        self.assertIn(
+            "Capture endpoint stalled at 0 packets in WASAPI Exclusive EventCallback mode.",
+            sec7,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

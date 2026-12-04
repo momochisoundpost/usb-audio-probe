@@ -13,12 +13,20 @@ from tests.fixtures.descriptors import (
     build_uac2_xmos_dsd_async_config,
 )
 from usb_audio_probe.backends import linux_libusb
+from usb_audio_probe.backends.base import UsbTransportError
 from usb_audio_probe.backends.linux_libusb import (
+    LIBUSB_ERROR_ACCESS,
+    LIBUSB_ERROR_PIPE,
     LIBUSB_SUCCESS,
     LIBUSB_TRANSFER_COMPLETED,
     LIBUSB_TRANSFER_ERROR,
+    LibusbControlTransport,
     LibusbIsochSession,
     LinuxLibusbBackend,
+    _LibusbConfigDescriptor,
+    _LibusbDeviceDescriptor,
+    _LibusbInterface,
+    _LibusbInterfaceDescriptor,
     _LibusbIsoPacketDescriptor,
     _LibusbTransfer,
     _get_iso_packet_array,
@@ -26,7 +34,7 @@ from usb_audio_probe.backends.linux_libusb import (
 from usb_audio_probe.backends.linux_os import collect_linux_os_stack
 from usb_audio_probe.descriptors.parser import parse_config_descriptor
 from usb_audio_probe.descriptors.quirks import analyze_architecture
-from usb_audio_probe.models import AudioInterface, DeviceInfo
+from usb_audio_probe.models import AudioInterface, DeviceInfo, HidInterfaceInfo, ParsedDescriptors
 from usb_audio_probe.probers.isoch import (
     CadenceAccumulator,
     compute_drift_ppm,
@@ -572,6 +580,317 @@ class TestIsochAndLinuxBackends(unittest.TestCase):
             session._handle_signal(15, None)
         finally:
             session.close()
+
+    def test_libusb_control_transport_detaches_claims_releases_and_reattaches(self) -> None:
+        events: list[tuple[str, int]] = []
+
+        class TrackingLib:
+            def __init__(self, active_ifs: set[int]) -> None:
+                self._active = active_ifs
+                self.closed = False
+                self.exited = False
+
+            def libusb_kernel_driver_active(self, handle: Any, if_num: int) -> int:
+                events.append(("active", if_num))
+                return 1 if if_num in self._active else 0
+
+            def libusb_detach_kernel_driver(self, handle: Any, if_num: int) -> int:
+                events.append(("detach", if_num))
+                return LIBUSB_SUCCESS
+
+            def libusb_claim_interface(self, handle: Any, if_num: int) -> int:
+                events.append(("claim", if_num))
+                return LIBUSB_SUCCESS
+
+            def libusb_release_interface(self, handle: Any, if_num: int) -> int:
+                events.append(("release", if_num))
+                return LIBUSB_SUCCESS
+
+            def libusb_attach_kernel_driver(self, handle: Any, if_num: int) -> int:
+                events.append(("attach", if_num))
+                return LIBUSB_SUCCESS
+
+            def libusb_close(self, handle: Any) -> None:
+                self.closed = True
+
+            def libusb_exit(self, ctx: Any) -> None:
+                self.exited = True
+
+        # IF 0 (AC) and IF 3 (HID) have active kernel drivers; IF 4 (DFU) does not
+        fake_lib = TrackingLib(active_ifs={0, 3})
+        parsed = ParsedDescriptors(
+            ac_interfaces=[0],
+            hid_interfaces=[HidInterfaceInfo(if_num=3)],
+            dfu_interfaces=[{"if_num": 4}],
+        )
+        dev = DeviceInfo(vid=0x20B1, pid=0x0008, bus=1, address=5)
+        backend = LinuxLibusbBackend()
+
+        with mock.patch.object(
+            backend,
+            "_open_matching_device",
+            return_value=(fake_lib, ctypes.c_void_p(10), ctypes.c_void_p(20), dev),
+        ):
+            transport = backend.open_control_transport(dev, parsed)
+            self.assertIsInstance(transport, LibusbControlTransport)
+            assert isinstance(transport, LibusbControlTransport)
+
+            # Signal handler must be non-reentrant
+            with self.assertRaises(KeyboardInterrupt):
+                transport._handle_signal(2, None)
+            transport._handle_signal(2, None)
+            transport._handle_signal(15, None)
+
+            transport.close()
+
+        self.assertEqual(
+            events,
+            [
+                ("active", 0),
+                ("detach", 0),
+                ("claim", 0),
+                ("active", 3),
+                ("detach", 3),
+                ("claim", 3),
+                ("active", 4),
+                ("claim", 4),
+                ("release", 4),
+                ("release", 3),
+                ("release", 0),
+                ("attach", 3),
+                ("attach", 0),
+            ],
+        )
+        self.assertTrue(fake_lib.closed)
+        self.assertTrue(fake_lib.exited)
+
+        # open_control_transport must propagate UsbTransportError (e.g. ACCESS_DENIED)
+        with mock.patch.object(
+            backend,
+            "_open_matching_device",
+            side_effect=UsbTransportError("ACCESS_DENIED", "libusb_open: ACCESS_DENIED (-3)"),
+        ):
+            with self.assertRaises(UsbTransportError) as err_ctx:
+                backend.open_control_transport(dev, parsed)
+            self.assertEqual(err_ctx.exception.code, "ACCESS_DENIED")
+
+    def test_linux_list_devices_filters_to_usb_audio_only(self) -> None:
+        # Build two mock libusb devices: dev 1 (Audio 0x01) and dev 2 (HID-only 0x03)
+        audio_alt = _LibusbInterfaceDescriptor(bInterfaceClass=0x01)
+        audio_if = _LibusbInterface(altsetting=ctypes.pointer(audio_alt), num_altsetting=1)
+        audio_cfg = _LibusbConfigDescriptor(bNumInterfaces=1, interface=ctypes.pointer(audio_if))
+
+        hid_alt = _LibusbInterfaceDescriptor(bInterfaceClass=0x03)
+        hid_if = _LibusbInterface(altsetting=ctypes.pointer(hid_alt), num_altsetting=1)
+        hid_cfg = _LibusbConfigDescriptor(bNumInterfaces=1, interface=ctypes.pointer(hid_if))
+
+        freed_cfgs: list[int] = []
+
+        class MockListLib:
+            def __init__(self) -> None:
+                self._dev_arr = (ctypes.c_void_p * 2)(101, 202)
+
+            def libusb_init(self, ctx_ptr: Any) -> int:
+                ctx_ptr._obj.value = 1
+                return LIBUSB_SUCCESS
+
+            def libusb_exit(self, ctx: Any) -> None:
+                pass
+
+            def libusb_get_device_list(self, ctx: Any, list_ptr: Any) -> int:
+                addr = ctypes.c_void_p(ctypes.addressof(self._dev_arr))
+                ctypes.memmove(list_ptr, ctypes.byref(addr), ctypes.sizeof(ctypes.c_void_p))
+                return 2
+
+            def libusb_free_device_list(self, dev_list: Any, unref: int) -> None:
+                pass
+
+            def libusb_get_device_descriptor(self, dev: int, desc_ptr: Any) -> int:
+                d = desc_ptr._obj
+                if dev == 101:
+                    d.idVendor = 0x0D8C
+                    d.idProduct = 0x0270
+                    d.bcdUSB = 0x0200
+                    d.iManufacturer = 1
+                    d.iProduct = 2
+                else:
+                    d.idVendor = 0x046D
+                    d.idProduct = 0xC52B
+                    d.bcdUSB = 0x0200
+                return LIBUSB_SUCCESS
+
+            def libusb_get_active_config_descriptor(self, dev: int, cfg_ptr: Any) -> int:
+                cfg = audio_cfg if dev == 101 else hid_cfg
+                addr = ctypes.c_void_p(ctypes.addressof(cfg))
+                ctypes.memmove(cfg_ptr, ctypes.byref(addr), ctypes.sizeof(ctypes.c_void_p))
+                return LIBUSB_SUCCESS
+
+            def libusb_free_config_descriptor(self, cfg_ptr: Any) -> None:
+                freed_cfgs.append(ctypes.addressof(cfg_ptr.contents))
+
+            def libusb_get_device_speed(self, dev: int) -> int:
+                return 3
+
+            def libusb_get_bus_number(self, dev: int) -> int:
+                return 1
+
+            def libusb_get_device_address(self, dev: int) -> int:
+                return 7 if dev == 101 else 8
+
+            def libusb_open(self, dev: int, handle_ptr: Any) -> int:
+                handle_ptr._obj.value = 500
+                return LIBUSB_SUCCESS
+
+            def libusb_close(self, handle: Any) -> None:
+                pass
+
+            def libusb_get_string_descriptor_ascii(
+                self, handle: Any, idx: int, buf: Any, length: int
+            ) -> int:
+                table = {1: b"Dolphin Sound", 2: b"DS-ORCA MK3"}
+                raw = table.get(idx)
+                if raw is None:
+                    return LIBUSB_ERROR_PIPE
+                ctypes.memmove(buf, raw, len(raw))
+                return len(raw)
+
+        backend = LinuxLibusbBackend()
+        backend._lib = MockListLib()  # type: ignore[assignment]
+        devices = backend.list_devices()
+
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(devices[0].vid, 0x0D8C)
+        self.assertEqual(devices[0].pid, 0x0270)
+        self.assertEqual(devices[0].manufacturer, "Dolphin Sound")
+        self.assertEqual(devices[0].product, "DS-ORCA MK3")
+        self.assertEqual(len(freed_cfgs), 2)
+
+    def test_linux_read_descriptors_populates_strings_and_hid_report_descriptor(self) -> None:
+        raw_cfg = bytes.fromhex(DS_ORCA_CONFIG_HEX)
+        # 18-byte USB Device Descriptor with iManufacturer=1, iProduct=2, iSerialNumber=3
+        raw_dev = bytes(
+            [
+                18, 0x01, 0x00, 0x02, 0xEF, 0x02, 0x01, 64,
+                0x8C, 0x0D, 0x70, 0x02, 0x04, 0x01, 1, 2, 3, 1,
+            ]
+        )
+        # Vendor 0xFF00 HID Report Descriptor with Feature Report ID 5 (16 bytes)
+        raw_hid_report = bytes.fromhex("0600ff0901a101850575089510b102c0")
+
+        def _make_mock_lib(*, fail_hid: bool = False) -> tuple[Any, list[tuple[str, int]]]:
+            hid_events: list[tuple[str, int]] = []
+
+            class MockReadLib:
+                def libusb_control_transfer(
+                    self,
+                    handle: Any,
+                    bm_req: int,
+                    b_req: int,
+                    w_val: int,
+                    w_idx: int,
+                    buf_ptr: Any,
+                    length: int,
+                    timeout: int,
+                ) -> int:
+                    if bm_req == 0x80 and b_req == 0x06 and w_val == 0x0100:
+                        data = raw_dev[:length]
+                    elif bm_req == 0x80 and b_req == 0x06 and w_val == 0x0200:
+                        data = raw_cfg[:length]
+                    elif bm_req == 0x81 and b_req == 0x06 and w_val == 0x2200:
+                        if fail_hid:
+                            return LIBUSB_ERROR_ACCESS
+                        data = raw_hid_report[:length]
+                    else:
+                        return LIBUSB_ERROR_PIPE
+                    ctypes.memmove(buf_ptr, data, len(data))
+                    return len(data)
+
+                def libusb_get_string_descriptor_ascii(
+                    self, handle: Any, idx: int, buf: Any, length: int
+                ) -> int:
+                    table = {1: b"Dolphin Sound", 2: b"DS-ORCA MK3", 3: b"SN-999"}
+                    raw = table.get(idx)
+                    if raw is None:
+                        return LIBUSB_ERROR_PIPE
+                    ctypes.memmove(buf, raw, len(raw))
+                    return len(raw)
+
+                def libusb_kernel_driver_active(self, handle: Any, if_num: int) -> int:
+                    hid_events.append(("active", if_num))
+                    return 1
+
+                def libusb_detach_kernel_driver(self, handle: Any, if_num: int) -> int:
+                    hid_events.append(("detach", if_num))
+                    return LIBUSB_SUCCESS
+
+                def libusb_claim_interface(self, handle: Any, if_num: int) -> int:
+                    hid_events.append(("claim", if_num))
+                    return LIBUSB_SUCCESS
+
+                def libusb_release_interface(self, handle: Any, if_num: int) -> int:
+                    hid_events.append(("release", if_num))
+                    return LIBUSB_SUCCESS
+
+                def libusb_attach_kernel_driver(self, handle: Any, if_num: int) -> int:
+                    hid_events.append(("attach", if_num))
+                    return LIBUSB_SUCCESS
+
+                def libusb_close(self, handle: Any) -> None:
+                    pass
+
+                def libusb_exit(self, ctx: Any) -> None:
+                    pass
+
+            return MockReadLib(), hid_events
+
+        # 1) Happy path: strings + HID Report Descriptor parsed, HID interface detached & reattached
+        mock_lib, hid_events = _make_mock_lib(fail_hid=False)
+        dev_info = DeviceInfo(vid=0x0D8C, pid=0x0270, speed="HighSpeed")
+        backend = LinuxLibusbBackend()
+        with mock.patch.object(
+            backend,
+            "_open_matching_device",
+            return_value=(mock_lib, ctypes.c_void_p(1), ctypes.c_void_p(2), dev_info),
+        ):
+            info, parsed = backend.read_descriptors(0x0D8C, 0x0270)
+
+        self.assertEqual(parsed.strings, {1: "Dolphin Sound", 2: "DS-ORCA MK3", 3: "SN-999"})
+        self.assertEqual(info.manufacturer, "Dolphin Sound")
+        self.assertEqual(info.product, "DS-ORCA MK3")
+        self.assertEqual(info.serial, "SN-999")
+        self.assertEqual(len(parsed.hid_interfaces), 1)
+        hid_if = parsed.hid_interfaces[0]
+        self.assertEqual(hid_if.source, "raw_descriptor")
+        self.assertEqual(hid_if.raw_descriptor_hex, raw_hid_report.hex())
+        self.assertEqual(hid_if.parsed_caps.get("vendor_usage_pages"), [0xFF00])
+        self.assertEqual(hid_if.parsed_caps.get("feature_report_ids"), [5])
+        self.assertIsNone(hid_if.error)
+        self.assertEqual(
+            hid_events,
+            [
+                ("active", hid_if.if_num),
+                ("detach", hid_if.if_num),
+                ("claim", hid_if.if_num),
+                ("release", hid_if.if_num),
+                ("attach", hid_if.if_num),
+            ],
+        )
+
+        # 2) HID GET_DESCRIPTOR failure falls back cleanly without failing read_descriptors
+        mock_lib_fail, hid_events_fail = _make_mock_lib(fail_hid=True)
+        dev_info2 = DeviceInfo(vid=0x0D8C, pid=0x0270, speed="HighSpeed")
+        with mock.patch.object(
+            backend,
+            "_open_matching_device",
+            return_value=(mock_lib_fail, ctypes.c_void_p(1), ctypes.c_void_p(2), dev_info2),
+        ):
+            _, parsed_fail = backend.read_descriptors(0x0D8C, 0x0270)
+
+        self.assertEqual(len(parsed_fail.hid_interfaces), 1)
+        self.assertIsNone(parsed_fail.hid_interfaces[0].raw_descriptor_hex)
+        self.assertIn("ACCESS_DENIED", parsed_fail.hid_interfaces[0].error or "")
+        self.assertIn(("release", parsed_fail.hid_interfaces[0].if_num), hid_events_fail)
+        self.assertIn(("attach", parsed_fail.hid_interfaces[0].if_num), hid_events_fail)
 
 
 if __name__ == "__main__":

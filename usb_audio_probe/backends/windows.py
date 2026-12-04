@@ -478,13 +478,67 @@ def _select_wasapi_endpoint_match(
     return name_match_idx
 
 
+def merge_hidp_caps(existing: dict[str, Any], caps: dict[str, Any]) -> dict[str, Any]:
+    """Merge a Windows HidP_GetCaps dict into parsed_caps without dropping earlier TLCs."""
+    merged = dict(existing)
+    collections = list(merged.get("collections") or [])
+    if not collections and "usage_page" in merged:
+        collections.append(
+            {
+                k: v
+                for k, v in merged.items()
+                if k not in ("collections", "vendor_usage_pages", "usage_pages", "hid_descriptor")
+            }
+        )
+    collections.append(dict(caps))
+    merged["collections"] = collections
+
+    usage_pages: set[int] = set(merged.get("usage_pages") or [])
+    vendor_pages: set[int] = set(merged.get("vendor_usage_pages") or [])
+    for col in collections:
+        up = col.get("usage_page")
+        if isinstance(up, int):
+            usage_pages.add(up)
+            if 0xFF00 <= up <= 0xFFFF:
+                vendor_pages.add(up)
+    merged["usage_pages"] = sorted(usage_pages)
+    merged["vendor_usage_pages"] = sorted(vendor_pages)
+
+    for len_key in (
+        "input_report_byte_length",
+        "output_report_byte_length",
+        "feature_report_byte_length",
+    ):
+        prev_val = merged.get(len_key, 0)
+        new_val = caps.get(len_key, 0)
+        merged[len_key] = max(
+            int(prev_val) if isinstance(prev_val, int) else 0,
+            int(new_val) if isinstance(new_val, int) else 0,
+        )
+
+    for key, val in caps.items():
+        if key in (
+            "collections",
+            "vendor_usage_pages",
+            "usage_pages",
+            "input_report_byte_length",
+            "output_report_byte_length",
+            "feature_report_byte_length",
+        ):
+            continue
+        if key not in merged:
+            merged[key] = val
+
+    return merged
+
+
 def build_hidp_interface_info(if_num: int, caps: dict[str, Any]) -> HidInterfaceInfo:
     """Build a HidInterfaceInfo populated from Windows hid.dll HidP_GetCaps metadata."""
     return HidInterfaceInfo(
         if_num=if_num,
         source="win32_hidp",
         raw_descriptor_hex=None,
-        parsed_caps=dict(caps),
+        parsed_caps=merge_hidp_caps({}, caps),
     )
 
 
@@ -1137,7 +1191,7 @@ def _enrich_hid_interfaces_win32(
                 if target is not None:
                     target.source = "win32_hidp"
                     target.raw_descriptor_hex = None
-                    target.parsed_caps.update(caps_dict)
+                    target.parsed_caps = merge_hidp_caps(target.parsed_caps, caps_dict)
                 else:
                     new_info = build_hidp_interface_info(if_num, caps_dict)
                     parsed.hid_interfaces.append(new_info)
