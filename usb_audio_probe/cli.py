@@ -333,8 +333,16 @@ def _probe_ep0_safely(
     parsed,
     *,
     vendor_probe: bool,
+    winusb: bool,
     winusb_guid: Optional[str],
 ) -> Ep0ProbeReport:
+    if isinstance(active_backend, WindowsBackend) and not (winusb or winusb_guid is not None):
+        return Ep0ProbeReport(
+            transport="none",
+            vendor_probe_enabled=vendor_probe,
+            errors=["Skipped on Windows (--winusb not passed)."],
+        )
+
     transport = None
     try:
         if isinstance(active_backend, WindowsBackend):
@@ -488,6 +496,7 @@ def main(
         device,
         parsed,
         vendor_probe=vendor_probe,
+        winusb=bool(args.winusb),
         winusb_guid=args.winusb_guid,
     )
 

@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from tests.fixtures.descriptors import DS_ORCA_CONFIG_HEX
 from usb_audio_probe.backends.base import ControlTransport, UsbTransportError
+from usb_audio_probe.backends.windows import WindowsBackend
 from usb_audio_probe.cli import (
     interactive_select_device,
     main,
@@ -398,6 +399,107 @@ class TestCliMain(unittest.TestCase):
             self.assertEqual(loaded.probe_mode, "quick+vendor")
             self.assertIsNotNone(loaded.ep0)
             self.assertTrue(loaded.ep0.vendor_probe_enabled)
+
+    def test_cli_windows_backend_gates_ep0_on_winusb_flags(self) -> None:
+        class _FakeWindowsBackend(WindowsBackend):
+            def __init__(self, transport: _FakeControlTransport) -> None:
+                self.transport = transport
+                self.open_control_calls: list[Optional[str]] = []
+
+            def read_descriptors(
+                self,
+                vid: int,
+                pid: int,
+                bus: Optional[int] = None,
+                addr: Optional[int] = None,
+            ) -> tuple[DeviceInfo, ParsedDescriptors]:
+                raw_cfg = bytes.fromhex(DS_ORCA_CONFIG_HEX)
+                parsed = parse_config_descriptor(raw_cfg)
+                dev = DeviceInfo(
+                    vid=vid,
+                    pid=pid,
+                    bcd_device=0x0104,
+                    bcd_usb=0x0200,
+                    speed="HighSpeed",
+                    manufacturer="Dolphin Sound",
+                    product="DS-ORCA MK3",
+                )
+                return dev, parsed
+
+            def probe_os_stack(
+                self,
+                device: DeviceInfo,
+                parsed: ParsedDescriptors,
+                drift_seconds: float = 15.0,
+                rates: Optional[list[int]] = None,
+            ) -> OsStackReport:
+                return OsStackReport(os_name="windows", elevated=False)
+
+            def open_control_transport(
+                self,
+                device: DeviceInfo,
+                parsed: Optional[ParsedDescriptors] = None,
+                winusb_guid: Optional[str] = None,
+            ) -> ControlTransport:
+                self.open_control_calls.append(winusb_guid)
+                return self.transport
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Without --winusb or --winusb-guid: skip WinUSB EP0 probing
+            t1 = _FakeControlTransport()
+            b1 = _FakeWindowsBackend(t1)
+            out1 = Path(td) / "no_winusb"
+            rc1 = main(
+                ["--vid", "0D8C", "--pid", "0270", "--quick", "--out-dir", str(out1)],
+                backend=b1,
+                is_tty=False,
+                output_fn=lambda _s: None,
+            )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(b1.open_control_calls, [])
+            loaded1 = load_dossier_json(next(out1.glob("*.json")))
+            self.assertIsNotNone(loaded1.ep0)
+            self.assertEqual(loaded1.ep0.transport, "none")
+            self.assertTrue(any("--winusb" in e for e in loaded1.ep0.errors))
+
+            # 2) With --winusb: open_control_transport is invoked
+            t2 = _FakeControlTransport()
+            b2 = _FakeWindowsBackend(t2)
+            out2 = Path(td) / "with_winusb"
+            rc2 = main(
+                ["--vid", "0D8C", "--pid", "0270", "--quick", "--winusb", "--out-dir", str(out2)],
+                backend=b2,
+                is_tty=False,
+                output_fn=lambda _s: None,
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(b2.open_control_calls, [None])
+            self.assertTrue(t2.closed)
+
+            # 3) With --winusb-guid: open_control_transport is invoked with the GUID
+            guid = "{12345678-1234-1234-1234-1234567890AB}"
+            t3 = _FakeControlTransport()
+            b3 = _FakeWindowsBackend(t3)
+            out3 = Path(td) / "with_guid"
+            rc3 = main(
+                [
+                    "--vid",
+                    "0D8C",
+                    "--pid",
+                    "0270",
+                    "--quick",
+                    "--winusb-guid",
+                    guid,
+                    "--out-dir",
+                    str(out3),
+                ],
+                backend=b3,
+                is_tty=False,
+                output_fn=lambda _s: None,
+            )
+            self.assertEqual(rc3, 0)
+            self.assertEqual(b3.open_control_calls, [guid])
+            self.assertTrue(t3.closed)
 
 
 if __name__ == "__main__":
