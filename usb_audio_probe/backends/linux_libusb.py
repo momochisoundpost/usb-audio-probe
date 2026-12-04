@@ -126,6 +126,7 @@ _LibusbTransfer._fields_ = [
     ("user_data", ctypes.c_void_p),
     ("buffer", ctypes.c_void_p),
     ("num_iso_packets", ctypes.c_int),
+    ("iso_packet_desc", _LibusbIsoPacketDescriptor * 0),
 ]
 
 
@@ -268,7 +269,7 @@ def _get_iso_packet_array(
     transfer_ptr: ctypes.POINTER(_LibusbTransfer), num_packets: int
 ) -> ctypes.Array[_LibusbIsoPacketDescriptor]:
     base_addr = ctypes.addressof(transfer_ptr.contents)
-    arr_addr = base_addr + ctypes.sizeof(_LibusbTransfer)
+    arr_addr = base_addr + _LibusbTransfer.iso_packet_desc.offset
     return (_LibusbIsoPacketDescriptor * num_packets).from_address(arr_addr)
 
 
@@ -389,6 +390,8 @@ class LibusbIsochSession:
         self._signals_installed = False
 
     def _handle_signal(self, signum: int, frame: Any) -> None:
+        if self._stop_requested or self._closed:
+            return
         self._stop_requested = True
         raise KeyboardInterrupt(f"Signal {signum} received during active isoch probe")
 
@@ -467,6 +470,7 @@ class LibusbIsochSession:
         frame_bytes: int,
         uframes_per_sec: int,
         duration_s: float,
+        in_frame_bytes: Optional[int] = None,
     ) -> dict[str, Any]:
         """Run an 8-URB async isochronous ring (32 uframes/URB HS or 8 frames/URB FS)."""
         if self._closed:
@@ -479,6 +483,8 @@ class LibusbIsochSession:
         )
         cadence = CadenceAccumulator(sample_rate, uframes_per_sec)
         fill_byte = 0x00 if out_payload_byte is None else (out_payload_byte & 0xFF)
+        out_fb = max(1, frame_bytes)
+        in_fb = max(1, in_frame_bytes if in_frame_bytes is not None else frame_bytes)
 
         stats: dict[str, Any] = {
             "packets_submitted": 0,
@@ -487,6 +493,8 @@ class LibusbIsochSession:
             "non_zero_audio_packets": 0,
             "total_bytes": 0,
             "total_frames": 0,
+            "out_total_frames": 0,
+            "in_total_frames": 0,
             "min_packet_bytes": None,
             "max_packet_bytes": None,
             "measured_rate_hz": None,
@@ -506,7 +514,7 @@ class LibusbIsochSession:
             iso_arr = _get_iso_packet_array(xfer, packets_per_urb)
             total_len = 0
             for i in range(packets_per_urb):
-                pkt_len = min(out_mps, cadence.next_frames() * frame_bytes)
+                pkt_len = min(out_mps, cadence.next_frames() * out_fb)
                 iso_arr[i].length = pkt_len
                 iso_arr[i].actual_length = 0
                 iso_arr[i].status = 0
@@ -529,6 +537,7 @@ class LibusbIsochSession:
             entry = active_transfers.get(key)
             if entry is None:
                 return
+            entry["inflight"] = False
             inflight -= 1
             role = entry["role"]
             pkt_count = entry["pkt_count"]
@@ -542,14 +551,19 @@ class LibusbIsochSession:
                 if role == "fb":
                     if pkt.status == LIBUSB_TRANSFER_COMPLETED and actual >= 3:
                         stats["feedback_packets"].append(raw_buf[offset : offset + actual])
-                else:
+                elif pkt.status == LIBUSB_TRANSFER_COMPLETED:
                     stats["packets_completed"] += 1
                     if actual == 0:
                         stats["zero_length_packets"] += 1
                     else:
                         stats["non_zero_audio_packets"] += 1
                         stats["total_bytes"] += actual
-                        stats["total_frames"] += actual // max(1, frame_bytes)
+                        role_fb = in_fb if role == "in" else out_fb
+                        pkt_frames = actual // role_fb
+                        if role == "in":
+                            stats["in_total_frames"] += pkt_frames
+                        else:
+                            stats["out_total_frames"] += pkt_frames
                         if (
                             stats["min_packet_bytes"] is None
                             or actual < stats["min_packet_bytes"]
@@ -571,6 +585,7 @@ class LibusbIsochSession:
                     _prepare_in_urb(entry, fb_mps, pkt_count)
                 rc = self._lib.libusb_submit_transfer(xfer_ptr)
                 if rc == LIBUSB_SUCCESS:
+                    entry["inflight"] = True
                     inflight += 1
                     if role != "fb":
                         stats["packets_submitted"] += pkt_count
@@ -597,6 +612,7 @@ class LibusbIsochSession:
                     "xfer": xfer,
                     "buf": buf,
                     "pkt_count": pkt_count,
+                    "inflight": False,
                 }
                 active_transfers[ctypes.addressof(xfer.contents)] = entry
                 if role == "out":
@@ -606,6 +622,7 @@ class LibusbIsochSession:
                 rc = self._lib.libusb_submit_transfer(xfer)
                 if rc != LIBUSB_SUCCESS:
                     _raise_libusb_error(rc, f"libusb_submit_transfer({role} EP 0x{ep:02X})")
+                entry["inflight"] = True
                 inflight += 1
                 if role != "fb":
                     stats["packets_submitted"] += pkt_count
@@ -626,7 +643,8 @@ class LibusbIsochSession:
         finally:
             stopping = True
             for entry in active_transfers.values():
-                self._lib.libusb_cancel_transfer(entry["xfer"])
+                if entry["inflight"]:
+                    self._lib.libusb_cancel_transfer(entry["xfer"])
 
             drain_deadline = time.monotonic() + (DEFAULT_ISOCH_DRAIN_TIMEOUT_MS / 1000.0)
             drain_tv = _Timeval(0, 20_000)
@@ -636,17 +654,24 @@ class LibusbIsochSession:
                 )
 
             for entry in active_transfers.values():
-                self._lib.libusb_free_transfer(entry["xfer"])
+                if not entry["inflight"]:
+                    self._lib.libusb_free_transfer(entry["xfer"])
             active_transfers.clear()
 
         elapsed = max(0.001, time.monotonic() - start_time)
-        if stats["total_frames"] > 0:
-            stats["measured_rate_hz"] = stats["total_frames"] / elapsed
+        if in_ep is not None:
+            primary_frames = stats["in_total_frames"]
+        else:
+            primary_frames = stats["out_total_frames"]
+        stats["total_frames"] = primary_frames
+        if primary_frames > 0:
+            stats["measured_rate_hz"] = primary_frames / elapsed
         return stats
 
     def close(self) -> None:
         if self._closed:
             return
+        self._stop_requested = True
         self._closed = True
         try:
             for if_num in sorted(self._streaming_interfaces):

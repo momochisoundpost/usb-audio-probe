@@ -99,6 +99,7 @@ class IsochSession(Protocol):
         frame_bytes: int,
         uframes_per_sec: int,
         duration_s: float,
+        in_frame_bytes: Optional[int] = None,
     ) -> dict[str, Any]: ...
 
 
@@ -342,6 +343,54 @@ def _resolve_active_clock_source(
     return None
 
 
+def _set_sample_rate(
+    session: IsochSession,
+    parsed: ParsedDescriptors,
+    cs_ent: Optional[TopologyEntity],
+    ac_if: int,
+    ep_address: int,
+    rate: int,
+) -> None:
+    if parsed.uac_version == "2.0" and cs_ent is not None:
+        w_val = (CS_SAM_FREQ_CONTROL << 8) | 0
+        w_idx = (cs_ent.unit_id << 8) | (ac_if & 0xFF)
+        rate_bytes = struct.pack("<I", rate)
+        validate_allowed_control_out(
+            BM_REQ_CLASS_IF_OUT,
+            UAC_REQ_SET_CUR,
+            w_val,
+            w_idx,
+            rate_bytes,
+        )
+        session.control_out_allowed(
+            BM_REQ_CLASS_IF_OUT,
+            UAC_REQ_SET_CUR,
+            w_val,
+            w_idx,
+            rate_bytes,
+            timeout_ms=DEFAULT_EP0_TIMEOUT_MS,
+        )
+    elif parsed.uac_version == "1.0":
+        w_val = (EP_SAMPLING_FREQ_CONTROL << 8) | 0
+        w_idx = ep_address
+        rate_bytes = rate.to_bytes(3, "little")
+        validate_allowed_control_out(
+            BM_REQ_CLASS_EP_OUT,
+            UAC_REQ_SET_CUR,
+            w_val,
+            w_idx,
+            rate_bytes,
+        )
+        session.control_out_allowed(
+            BM_REQ_CLASS_EP_OUT,
+            UAC_REQ_SET_CUR,
+            w_val,
+            w_idx,
+            rate_bytes,
+            timeout_ms=DEFAULT_EP0_TIMEOUT_MS,
+        )
+
+
 def run_active_isoch_probe(
     session: IsochSession,
     parsed: ParsedDescriptors,
@@ -538,44 +587,9 @@ def run_active_isoch_probe(
             for rate in target_rates:
                 # Set sample rate via allowlisted control OUT
                 try:
-                    if parsed.uac_version == "2.0" and cs_ent is not None:
-                        w_val = (CS_SAM_FREQ_CONTROL << 8) | 0
-                        w_idx = (cs_ent.unit_id << 8) | (ac_if & 0xFF)
-                        rate_bytes = struct.pack("<I", rate)
-                        validate_allowed_control_out(
-                            BM_REQ_CLASS_IF_OUT,
-                            UAC_REQ_SET_CUR,
-                            w_val,
-                            w_idx,
-                            rate_bytes,
-                        )
-                        session.control_out_allowed(
-                            BM_REQ_CLASS_IF_OUT,
-                            UAC_REQ_SET_CUR,
-                            w_val,
-                            w_idx,
-                            rate_bytes,
-                            timeout_ms=DEFAULT_EP0_TIMEOUT_MS,
-                        )
-                    elif parsed.uac_version == "1.0":
-                        w_val = (EP_SAMPLING_FREQ_CONTROL << 8) | 0
-                        w_idx = data_ep.address
-                        rate_bytes = rate.to_bytes(3, "little")
-                        validate_allowed_control_out(
-                            BM_REQ_CLASS_EP_OUT,
-                            UAC_REQ_SET_CUR,
-                            w_val,
-                            w_idx,
-                            rate_bytes,
-                        )
-                        session.control_out_allowed(
-                            BM_REQ_CLASS_EP_OUT,
-                            UAC_REQ_SET_CUR,
-                            w_val,
-                            w_idx,
-                            rate_bytes,
-                            timeout_ms=DEFAULT_EP0_TIMEOUT_MS,
-                        )
+                    _set_sample_rate(
+                        session, parsed, cs_ent, ac_if, data_ep.address, rate
+                    )
 
                     touched_interfaces.add(iface.if_num)
                     session.set_interface(iface.if_num, iface.alt_setting)
@@ -592,6 +606,7 @@ def run_active_isoch_probe(
                         frame_bytes=frame_bytes,
                         uframes_per_sec=uframes_per_sec,
                         duration_s=1.0,
+                        in_frame_bytes=frame_bytes if direction == "in" else None,
                     )
                 except UsbTransportError as exc:
                     report.streams.append(
@@ -655,7 +670,48 @@ def run_active_isoch_probe(
                     primary_out_iface.channels
                     * max(1, primary_out_iface.subslot_size),
                 )
+                fd_in_frame_bytes = max(
+                    1,
+                    primary_in_iface.channels
+                    * max(1, primary_in_iface.subslot_size),
+                )
                 try:
+                    # Explicitly switch clocks to fd_rate before starting full-duplex drift run
+                    if parsed.uac_version == "2.0":
+                        out_cs = _resolve_active_clock_source(
+                            primary_out_iface, entities_by_id, active_selector_pin
+                        )
+                        in_cs = _resolve_active_clock_source(
+                            primary_in_iface, entities_by_id, active_selector_pin
+                        )
+                        if out_cs is not None:
+                            _set_sample_rate(
+                                session,
+                                parsed,
+                                out_cs,
+                                _resolve_ac_if(out_cs, parsed),
+                                out_ep_obj.address,
+                                fd_rate,
+                            )
+                        if in_cs is not None and (
+                            out_cs is None or in_cs.unit_id != out_cs.unit_id
+                        ):
+                            _set_sample_rate(
+                                session,
+                                parsed,
+                                in_cs,
+                                _resolve_ac_if(in_cs, parsed),
+                                in_ep_obj.address,
+                                fd_rate,
+                            )
+                    elif parsed.uac_version == "1.0":
+                        _set_sample_rate(
+                            session, parsed, None, 0, out_ep_obj.address, fd_rate
+                        )
+                        _set_sample_rate(
+                            session, parsed, None, 0, in_ep_obj.address, fd_rate
+                        )
+
                     touched_interfaces.add(primary_out_iface.if_num)
                     touched_interfaces.add(primary_in_iface.if_num)
                     session.set_interface(
@@ -676,6 +732,7 @@ def run_active_isoch_probe(
                         frame_bytes=fd_frame_bytes,
                         uframes_per_sec=uframes_per_sec,
                         duration_s=float(drift_seconds),
+                        in_frame_bytes=fd_in_frame_bytes,
                     )
                     report.full_duplex_rate_hz = fd_rate
                     report.full_duplex_duration_s = float(drift_seconds)

@@ -1,13 +1,28 @@
 from __future__ import annotations
 
+import ctypes
 import struct
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Optional
+from unittest import mock
 
-from tests.fixtures.descriptors import build_uac2_xmos_dsd_async_config
-from usb_audio_probe.backends.linux_libusb import LinuxLibusbBackend
+from tests.fixtures.descriptors import (
+    DS_ORCA_CONFIG_HEX,
+    build_uac2_xmos_dsd_async_config,
+)
+from usb_audio_probe.backends import linux_libusb
+from usb_audio_probe.backends.linux_libusb import (
+    LIBUSB_SUCCESS,
+    LIBUSB_TRANSFER_COMPLETED,
+    LIBUSB_TRANSFER_ERROR,
+    LibusbIsochSession,
+    LinuxLibusbBackend,
+    _LibusbIsoPacketDescriptor,
+    _LibusbTransfer,
+    _get_iso_packet_array,
+)
 from usb_audio_probe.backends.linux_os import collect_linux_os_stack
 from usb_audio_probe.descriptors.parser import parse_config_descriptor
 from usb_audio_probe.descriptors.quirks import analyze_architecture
@@ -110,6 +125,7 @@ class FakeIsochSession:
         frame_bytes: int,
         uframes_per_sec: int,
         duration_s: float,
+        in_frame_bytes: Optional[int] = None,
     ) -> dict[str, Any]:
         call = {
             "out_ep": out_ep,
@@ -121,6 +137,7 @@ class FakeIsochSession:
             "fb_mps": fb_mps,
             "sample_rate": sample_rate,
             "frame_bytes": frame_bytes,
+            "in_frame_bytes": in_frame_bytes,
             "uframes_per_sec": uframes_per_sec,
             "duration_s": duration_s,
         }
@@ -339,6 +356,222 @@ class TestIsochAndLinuxBackends(unittest.TestCase):
         self.assertAlmostEqual(report.streams[0].feedback.mean_hz or 0.0, 48000.0, places=2)
         self.assertEqual(session.selector_pin, 2)
         self.assertEqual(session.current_rate_hz, 44100)
+
+    def test_libusb_transfer_iso_packet_desc_offset(self) -> None:
+        self.assertEqual(
+            _LibusbTransfer.iso_packet_desc.offset,
+            _LibusbTransfer.num_iso_packets.offset + ctypes.sizeof(ctypes.c_int),
+        )
+
+    def test_full_duplex_sets_fd_rate_and_passes_in_frame_bytes(self) -> None:
+        parsed = parse_config_descriptor(bytes.fromhex(DS_ORCA_CONFIG_HEX))
+        dev = DeviceInfo(vid=0x0D8C, pid=0x0270, speed="HighSpeed")
+        summary = analyze_architecture(dev, parsed)
+        session = FakeIsochSession(
+            initial_rate_hz=48000,
+            valid_clocks={0x0D, 0x0F},
+            supported_rates=[44100, 48000],
+        )
+
+        report = run_active_isoch_probe(
+            session,
+            parsed,
+            summary,
+            speed="HighSpeed",
+            rates=[44100, 48000],
+            drift_seconds=2,
+        )
+
+        self.assertEqual(report.full_duplex_rate_hz, 44100)
+        self.assertEqual(report.full_duplex_duration_s, 2.0)
+
+        # Last stream_isoch call is the full-duplex run (both out_ep and in_ep set)
+        fd_call = session.stream_calls[-1]
+        self.assertIsNotNone(fd_call["out_ep"])
+        self.assertIsNotNone(fd_call["in_ep"])
+        self.assertEqual(fd_call["sample_rate"], 44100)
+        self.assertEqual(fd_call["in_frame_bytes"], 4)  # 2ch * 2B (16-bit alt 1)
+
+        # Verify SET_CUR switched both CS 0x0D and CS 0x0F to 44100 before full-duplex run
+        # (after step 2 ended on 48000)
+        rate_writes = [
+            ((w_idx >> 8) & 0xFF, struct.unpack("<I", data)[0])
+            for (_, _, w_val, w_idx, data) in session.control_out_calls
+            if ((w_val >> 8) & 0xFF) == 0x01 and len(data) == 4
+        ]
+        # Before the final restoration writes (back to 48000), the full-duplex setup wrote 44100
+        # to both CS 0x0D and CS 0x0F
+        self.assertIn((0x0D, 44100), rate_writes[-4:-2])
+        self.assertIn((0x0F, 44100), rate_writes[-4:-2])
+
+    def test_libusb_stream_isoch_accounting_status_and_inflight_free_guard(self) -> None:
+        class FakeLibusb:
+            def __init__(self, *, leak_one_inflight: bool = False) -> None:
+                self.leak_one_inflight = leak_one_inflight
+                self._allocs: list[ctypes.Array[ctypes.c_char]] = []
+                self.submitted: list[int] = []
+                self.cancelled: list[int] = []
+                self.freed: list[int] = []
+                self._pending: list[ctypes.POINTER(_LibusbTransfer)] = []
+                self.stuck_addr: Optional[int] = None
+
+            def libusb_kernel_driver_active(self, handle: Any, if_num: int) -> int:
+                return 0
+
+            def libusb_claim_interface(self, handle: Any, if_num: int) -> int:
+                return LIBUSB_SUCCESS
+
+            def libusb_release_interface(self, handle: Any, if_num: int) -> int:
+                return LIBUSB_SUCCESS
+
+            def libusb_set_interface_alt_setting(
+                self, handle: Any, if_num: int, alt: int
+            ) -> int:
+                return LIBUSB_SUCCESS
+
+            def libusb_close(self, handle: Any) -> None:
+                pass
+
+            def libusb_exit(self, ctx: Any) -> None:
+                pass
+
+            def libusb_alloc_transfer(self, num_iso: int) -> ctypes.POINTER(_LibusbTransfer):
+                total = (
+                    _LibusbTransfer.iso_packet_desc.offset
+                    + num_iso * ctypes.sizeof(_LibusbIsoPacketDescriptor)
+                )
+                raw = ctypes.create_string_buffer(total)
+                self._allocs.append(raw)
+                return ctypes.cast(raw, ctypes.POINTER(_LibusbTransfer))
+
+            def libusb_submit_transfer(self, xfer: ctypes.POINTER(_LibusbTransfer)) -> int:
+                self.submitted.append(ctypes.addressof(xfer.contents))
+                self._pending.append(xfer)
+                return LIBUSB_SUCCESS
+
+            def libusb_cancel_transfer(self, xfer: ctypes.POINTER(_LibusbTransfer)) -> int:
+                self.cancelled.append(ctypes.addressof(xfer.contents))
+                return LIBUSB_SUCCESS
+
+            def libusb_free_transfer(self, xfer: ctypes.POINTER(_LibusbTransfer)) -> None:
+                self.freed.append(ctypes.addressof(xfer.contents))
+
+            def libusb_handle_events_timeout_completed(
+                self, ctx: Any, tv: Any, completed: Any
+            ) -> int:
+                if not self._pending:
+                    return LIBUSB_SUCCESS
+                if self.leak_one_inflight and self.stuck_addr is None and len(self._pending) > 1:
+                    self.stuck_addr = ctypes.addressof(self._pending[-1].contents)
+                batch = [
+                    x for x in self._pending if ctypes.addressof(x.contents) != self.stuck_addr
+                ]
+                self._pending = [
+                    x for x in self._pending if ctypes.addressof(x.contents) == self.stuck_addr
+                ]
+                for xfer in batch:
+                    pkt_count = xfer.contents.num_iso_packets
+                    iso_arr = _get_iso_packet_array(xfer, pkt_count)
+                    for i in range(pkt_count):
+                        if i == 0:
+                            # Simulate a non-completed error packet that must be ignored
+                            iso_arr[i].status = LIBUSB_TRANSFER_ERROR
+                            iso_arr[i].actual_length = 48
+                        else:
+                            iso_arr[i].status = LIBUSB_TRANSFER_COMPLETED
+                            # IN uses 6-byte frames (24B = 4 frames/pkt), OUT uses 4-byte frames (24B = 6 frames/pkt)
+                            iso_arr[i].actual_length = 24
+                    xfer.contents.callback(xfer)
+                return LIBUSB_SUCCESS
+
+        # 1) Full-duplex OUT (4B/frame) + IN (6B/frame): verify IN-only frame count & status check
+        fake_lib = FakeLibusb(leak_one_inflight=False)
+        with mock.patch.object(linux_libusb, "ISOCH_NUM_URBS", 1), mock.patch.object(
+            linux_libusb, "ISOCH_HS_PACKETS_PER_URB", 4
+        ):
+            session = LibusbIsochSession(fake_lib, ctypes.c_void_p(1), ctypes.c_void_p(2), [1])
+            try:
+                stats = session.stream_isoch(
+                    out_ep=0x03,
+                    out_payload_byte=0x00,
+                    out_mps=104,
+                    in_ep=0x81,
+                    in_mps=156,
+                    fb_ep=None,
+                    fb_mps=0,
+                    sample_rate=48000,
+                    frame_bytes=4,
+                    uframes_per_sec=8000,
+                    duration_s=0.05,
+                    in_frame_bytes=6,
+                )
+            finally:
+                session.close()
+
+        # 3 completed packets per URB (packet 0 had LIBUSB_TRANSFER_ERROR and must be ignored)
+        # IN: 3 * (24 // 6) = 12 frames; OUT: 3 * (24 // 4) = 18 frames
+        # Full-duplex total_frames must equal in_total_frames (never out + in = 30!)
+        self.assertGreaterEqual(stats["in_total_frames"], 12)
+        self.assertGreaterEqual(stats["out_total_frames"], 18)
+        self.assertEqual(stats["total_frames"], stats["in_total_frames"])
+        self.assertEqual(len(fake_lib.freed), 2)
+
+        # 2) Stuck-inflight transfer after drain timeout must NOT be freed
+        fake_lib_stuck = FakeLibusb(leak_one_inflight=True)
+        with mock.patch.object(linux_libusb, "ISOCH_NUM_URBS", 2), mock.patch.object(
+            linux_libusb, "ISOCH_HS_PACKETS_PER_URB", 4
+        ), mock.patch.object(linux_libusb, "DEFAULT_ISOCH_DRAIN_TIMEOUT_MS", 50):
+            session2 = LibusbIsochSession(
+                fake_lib_stuck, ctypes.c_void_p(1), ctypes.c_void_p(2), [1]
+            )
+            try:
+                session2.stream_isoch(
+                    out_ep=0x03,
+                    out_payload_byte=0x00,
+                    out_mps=104,
+                    in_ep=None,
+                    in_mps=0,
+                    fb_ep=None,
+                    fb_mps=0,
+                    sample_rate=48000,
+                    frame_bytes=4,
+                    uframes_per_sec=8000,
+                    duration_s=0.05,
+                )
+            finally:
+                session2.close()
+
+        # 2 transfers allocated; 1 completed (freed), 1 stayed inflight (must NOT be freed)
+        self.assertEqual(len(fake_lib_stuck.freed), 1)
+        stuck_addr = ctypes.addressof(fake_lib_stuck._pending[0].contents)
+        self.assertNotIn(stuck_addr, fake_lib_stuck.freed)
+
+    def test_signal_handler_is_non_reentrant_during_teardown(self) -> None:
+        class DummyLib:
+            def libusb_kernel_driver_active(self, h: Any, i: int) -> int:
+                return 0
+
+            def libusb_claim_interface(self, h: Any, i: int) -> int:
+                return LIBUSB_SUCCESS
+
+            def libusb_release_interface(self, h: Any, i: int) -> int:
+                return LIBUSB_SUCCESS
+
+            def libusb_close(self, h: Any) -> None:
+                pass
+
+            def libusb_exit(self, c: Any) -> None:
+                pass
+
+        session = LibusbIsochSession(DummyLib(), ctypes.c_void_p(1), ctypes.c_void_p(2), [])
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                session._handle_signal(2, None)
+            # Second signal during teardown must be ignored (no KeyboardInterrupt)
+            session._handle_signal(2, None)
+            session._handle_signal(15, None)
+        finally:
+            session.close()
 
 
 if __name__ == "__main__":
